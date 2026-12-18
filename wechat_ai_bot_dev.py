@@ -2,9 +2,11 @@ import os
 import sys
 import time
 import json
+import math
 import re
 import hashlib
 import ctypes
+from collections import OrderedDict
 from ctypes import wintypes
 import numpy as np
 from PIL import Image, ImageGrab
@@ -23,15 +25,104 @@ except Exception:
     mv_engine = None
 
 # =============================================================================
-# 0. WIN32 API DEFINITIONS & DESKTOP BINDING
+# 0. WIN32 API DEFINITIONS & DESKTOP BINDING (Explicit 64-bit Win32 Prototypes)
 # =============================================================================
-user32 = ctypes.windll.user32
-gdi32 = ctypes.windll.gdi32
-shcore = ctypes.windll.shcore
-kernel32 = ctypes.windll.kernel32
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+try:
+    shcore = ctypes.WinDLL("shcore", use_last_error=True)
+except Exception:
+    shcore = None
+
+# 显式声明 64 位安全的 Win32 函数签名，防止 HANDLE/HWND/HDC/HBITMAP 被截断为 32 位 c_int
+user32.OpenDesktopW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+user32.OpenDesktopW.restype = wintypes.HANDLE
+user32.SetThreadDesktop.argtypes = [wintypes.HANDLE]
+user32.SetThreadDesktop.restype = wintypes.BOOL
+user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+user32.CloseDesktop.restype = wintypes.BOOL
+user32.GetDC.argtypes = [wintypes.HWND]
+user32.GetDC.restype = wintypes.HDC
+user32.GetWindowDC.argtypes = [wintypes.HWND]
+user32.GetWindowDC.restype = wintypes.HDC
+user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+user32.ReleaseDC.restype = ctypes.c_int
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsIconic.restype = wintypes.BOOL
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
+user32.GetWindowPlacement.argtypes = [wintypes.HWND, ctypes.c_void_p]
+user32.GetWindowPlacement.restype = wintypes.BOOL
+user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+user32.PrintWindow.restype = wintypes.BOOL
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+user32.AttachThreadInput.restype = wintypes.BOOL
+user32.SetWindowPos.argtypes = [wintypes.HWND, ctypes.c_ssize_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+user32.SetWindowPos.restype = wintypes.BOOL
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.BringWindowToTop.argtypes = [wintypes.HWND]
+user32.BringWindowToTop.restype = wintypes.BOOL
+user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+user32.SwitchToThisWindow.restype = None
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostMessageW.restype = wintypes.BOOL
+user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
+user32.keybd_event.restype = None
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.GetSystemMetrics.restype = ctypes.c_int
+try:
+    user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+    user32.GetDpiForWindow.restype = wintypes.UINT
+except AttributeError:
+    pass
+
+gdi32.GetDeviceCaps.argtypes = [wintypes.HDC, ctypes.c_int]
+gdi32.GetDeviceCaps.restype = ctypes.c_int
+gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+gdi32.CreateCompatibleDC.restype = wintypes.HDC
+gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+gdi32.SelectObject.restype = wintypes.HGDIOBJ
+gdi32.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
+gdi32.GetDIBits.restype = ctypes.c_int
+gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+gdi32.DeleteObject.restype = wintypes.BOOL
+gdi32.DeleteDC.argtypes = [wintypes.HDC]
+gdi32.DeleteDC.restype = wintypes.BOOL
+
+kernel32.GetCurrentThreadId.argtypes = []
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+kernel32.CreateMutexW.restype = wintypes.HANDLE
 
 try:
-    shcore.SetProcessDpiAwareness(2) # Per-monitor DPI aware
+    if shcore is not None:
+        shcore.SetProcessDpiAwareness(2) # Per-monitor DPI aware
+    else:
+        user32.SetProcessDPIAware()
 except Exception:
     try:
         user32.SetProcessDPIAware()
@@ -58,7 +149,6 @@ else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 CONFIG_FILE = os.path.join(BASE_DIR, "wechat_config_dev.json")
-CONVO_MAP_FILE = os.path.join(BASE_DIR, "wechat_convo_map.json")
 PID_FILE = os.path.join(BASE_DIR, "wechat_bot_dev.pid")
 LOG_FILE = os.path.join(BASE_DIR, "wechat_bot_dev.log")
 
@@ -69,6 +159,29 @@ try:
         sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 except Exception:
     pass
+
+LOG_MAX_BYTES = 5 * 1024 * 1024  # 单日志文件上限 5MB
+LOG_BACKUP_COUNT = 3
+_LOG_ROTATE_CHECK_CNT = 0
+
+def _rotate_log_if_needed():
+    global _LOG_ROTATE_CHECK_CNT
+    _LOG_ROTATE_CHECK_CNT += 1
+    if _LOG_ROTATE_CHECK_CNT % 50 != 1:
+        return
+    try:
+        if not os.path.exists(LOG_FILE) or os.path.getsize(LOG_FILE) < LOG_MAX_BYTES:
+            return
+        for idx in range(LOG_BACKUP_COUNT, 0, -1):
+            src = LOG_FILE if idx == 1 else f"{LOG_FILE}.{idx - 1}"
+            dst = f"{LOG_FILE}.{idx}"
+            if os.path.exists(src):
+                try:
+                    os.replace(src, dst)
+                except Exception:
+                    pass
+    except Exception:
+        pass
 
 def log(msg):
     timestamp = time.strftime("[%Y-%m-%d %H:%M:%S]")
@@ -81,6 +194,7 @@ def log(msg):
         except Exception:
             pass
     try:
+        _rotate_log_if_needed()
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except Exception:
@@ -108,25 +222,93 @@ ocr_engine = init_ocr()
 # =============================================================================
 # 2. CONFIGURATION & STATE MANAGEMENT
 # =============================================================================
-LAST_PROCESSED_SIGNATURE = {}
-API_CONVERSATION_HISTORY = {}
-LAST_CLICKED_CANDIDATE_TIME = {}
+_STATE_CACHE_MAX = 200
+LAST_PROCESSED_SIGNATURE = OrderedDict()
+API_CONVERSATION_HISTORY = OrderedDict()
+LAST_CLICKED_CANDIDATE_TIME = OrderedDict()
 SEND_FAIL_RETRY = {}
+GEN_FAIL_RETRY = {}
 VOICE_CONVERTED_CACHE = {}
+_LAST_GEN_ERROR_KIND = None
+_LAST_NO_KEY_LOG_TS = 0.0
 LAST_CHAT_HASH = None
 LAST_SIDEBAR_HASH = None
+LAST_HEADER_HASH = None
 LAST_FULL_SCAN_TIME = 0
+LAST_LAYOUT_KEY = None
+LAST_HEADER_OCR = None
+LAST_SIDEBAR_OCR = None
+LAST_CHAT_OCR = None
+_LAST_CALIBRATED_LOG_KEY = None
+# 微信被最小化时的“暂停监听”边沿标记（只用于避免重复刷日志）
+_WECHAT_ICONIC_PAUSED = False
+
+def _lru_set(od, key, val, max_size=_STATE_CACHE_MAX):
+    """有界 LRU 字典写入，防止长时挂机内存无限增长"""
+    if isinstance(od, OrderedDict):
+        od[key] = val
+        od.move_to_end(key)
+        while len(od) > max_size:
+            od.popitem(last=False)
+    else:
+        od[key] = val
+
+def reset_scan_caches(chat_only=False):
+    """重置分轨像素哨兵与 ROI OCR 缓存，确保切窗或语音转写后下周期必触发新鲜识别"""
+    global LAST_CHAT_HASH, LAST_SIDEBAR_HASH, LAST_HEADER_HASH, LAST_FULL_SCAN_TIME
+    global LAST_HEADER_OCR, LAST_SIDEBAR_OCR, LAST_CHAT_OCR
+    LAST_CHAT_HASH = None
+    LAST_CHAT_OCR = None
+    LAST_FULL_SCAN_TIME = 0
+    if not chat_only:
+        LAST_SIDEBAR_HASH = None
+        LAST_HEADER_HASH = None
+        LAST_SIDEBAR_OCR = None
+        LAST_HEADER_OCR = None
+
+_LAST_GOOD_CONFIG = None
+_LAST_CONFIG_SIG = None
+_LAST_CONFIG_API_KEY = ""
 
 def load_config():
+    global _LAST_GOOD_CONFIG, _LAST_CONFIG_SIG, _LAST_CONFIG_API_KEY
     if os.path.exists(CONFIG_FILE):
         try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
+            st = os.stat(CONFIG_FILE)
+            cur_sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            cur_sig = None
+
+        if cur_sig is not None and cur_sig == _LAST_CONFIG_SIG and _LAST_GOOD_CONFIG is not None:
+            return _LAST_GOOD_CONFIG
+
+        for attempt in range(3):
+            try:
+                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    oa = loaded.get("openai_api") if isinstance(loaded.get("openai_api"), dict) else {}
+                    new_key = str(oa.get("api_key") or loaded.get("api_key") or "").strip()
+                    # 用户热补填或更换 API Key 时立即清除生成失败冷却，恢复未回消息响应
+                    if new_key and new_key != _LAST_CONFIG_API_KEY:
+                        GEN_FAIL_RETRY.clear()
+                    _LAST_CONFIG_API_KEY = new_key
+                    _LAST_GOOD_CONFIG = loaded
+                    try:
+                        st_after = os.stat(CONFIG_FILE)
+                        _LAST_CONFIG_SIG = (st_after.st_mtime_ns, st_after.st_size)
+                    except OSError:
+                        _LAST_CONFIG_SIG = cur_sig
+                    return loaded
+                break
+            except Exception:
+                if attempt < 2:
+                    time.sleep(0.03 * (attempt + 1))
+        if _LAST_GOOD_CONFIG is not None:
+            return _LAST_GOOD_CONFIG
     return {
         "whitelist_mode": True,
-        "whitelist": ["好友A", "好友B"],
+        "whitelist": ["好友备注A", "好友备注B"],
         "blacklist": ["文件传输助手", "微信团队", "订阅号", "公众号", "服务号"],
         "ai_engine": "openai_api",
         "openai_api": {
@@ -142,52 +324,256 @@ def load_config():
         "friend_personas": {}
     }
 
-def load_convo_map():
-    if os.path.exists(CONVO_MAP_FILE):
-        try:
-            with open(CONVO_MAP_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
-
 _CFG_WARNED = set()
 
 def cfg_float(dct, key, default):
-    """健壮读取数字配置项：非法/缺失时回退默认值，每个键只告警一次防刷屏"""
+    """健壮读取非负有限数字配置项：非法/NaN/Inf/负数/缺失时回退默认值，每个键只告警一次防刷屏"""
     try:
-        return float(dct.get(key, default))
+        raw = dct.get(key, default)
+        if raw is None or isinstance(raw, bool):
+            raise ValueError("invalid type")
+        val = float(raw)
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError("out of range")
+        return val
     except Exception:
         if key not in _CFG_WARNED:
             _CFG_WARNED.add(key)
-            log(f"⚠️ [配置项无效] {key} 不是合法数字，已回退默认值 {default}")
+            log(f"⚠️ [配置项无效] {key} 不是合法非负数字，已回退默认值 {default}")
         return float(default)
 
 # =============================================================================
 # 3. DPI & PHYSICAL LAYOUT ENGINE (WINDOW-SIZE INVARIANT)
 # =============================================================================
 def get_dpi_scale():
+    hdc = None
     try:
-        hdc = user32.GetDC(0)
+        hdc = user32.GetDC(None)
+        if not hdc:
+            return 1.0
         log_w = gdi32.GetDeviceCaps(hdc, 8)  # HORZRES
         phys_w = gdi32.GetDeviceCaps(hdc, 118) # DESKTOPHORZRES
-        user32.ReleaseDC(0, hdc)
-        scale = phys_w / float(log_w)
+        scale = phys_w / float(log_w) if log_w else 1.0
         return scale if scale > 0 else 1.0
     except Exception:
         return 1.0
+    finally:
+        if hdc:
+            try:
+                user32.ReleaseDC(None, hdc)
+            except Exception:
+                pass
 
-def compute_wechat_layout(W, H):
+def get_window_dpi_scale(hwnd=None):
+    """优先获取目标窗口所在显示器的实时 DPI 缩放比例（支持多屏异 DPI），失败回退主屏 DPI"""
+    if hwnd:
+        try:
+            dpi = int(user32.GetDpiForWindow(hwnd) or 0)
+            if dpi >= 96:
+                return max(1.0, min(3.0, dpi / 96.0))
+        except Exception:
+            pass
+    try:
+        return max(1.0, min(3.0, float(get_dpi_scale() or 1.0)))
+    except Exception:
+        return 1.0
+
+def _find_vertical_divider(arr_rgb, x_min, x_max, y_min, y_max, fallback_x):
+    """基于垂直连续灰度边缘投影精准定位 1px 竖向分割线（兼容浅色/深色主题与步进色块边界）"""
+    H, W = arr_rgb.shape[:2]
+    x_min = max(2, int(x_min))
+    x_max = min(W - 3, int(x_max))
+    y_min = max(0, int(y_min))
+    y_max = min(H, int(y_max))
+    if x_max - x_min < 8 or y_max - y_min < 60:
+        return None
+
+    step_y = 4 if (y_max - y_min) >= 320 else 2
+    sub = arr_rgb[y_min:y_max:step_y, x_min - 1:x_max + 2]
+    g = (
+        sub[:, :, 0].astype(np.int16) * 3
+        + sub[:, :, 1].astype(np.int16) * 6
+        + sub[:, :, 2].astype(np.int16) * 1
+    ) // 10
+    left_diff = np.abs(g[:, 1:-1] - g[:, :-2])
+    right_diff = np.abs(g[:, 2:] - g[:, 1:-1])
+    step_diff = np.abs(g[:, 2:] - g[:, :-2])
+    edge = np.maximum(np.maximum(left_diff, right_diff), step_diff)
+    continuity = np.mean(edge >= 4, axis=0)
+    col_std = np.std(g[:, 1:-1], axis=0)
+    mean_edge = np.mean(edge, axis=0)
+
+    valid = (continuity >= 0.72) & (col_std <= 24.0)
+    if not np.any(valid):
+        return None
+
+    xs = np.arange(x_min, x_max + 1, dtype=np.float32)
+    scores = (
+        continuity * 100.0
+        - col_std * 0.35
+        + np.minimum(mean_edge, 30.0) * 0.45
+        - np.abs(xs - float(fallback_x)) / float(max(1, W)) * 6.0
+    )
+    scores = np.where(valid, scores, -1e9)
+    return int(x_min + int(np.argmax(scores)))
+
+def _find_horizontal_divider(arr_rgb, x_min, x_max, y_min, y_max, fallback_y):
+    """基于水平连续灰度边缘投影精准定位 1px 横向分割线（兼容浅色/深色主题与高分屏）"""
+    H, W = arr_rgb.shape[:2]
+    x_min = max(0, int(x_min))
+    x_max = min(W, int(x_max))
+    y_min = max(2, int(y_min))
+    y_max = min(H - 3, int(y_max))
+    if x_max - x_min < 80 or y_max - y_min < 8:
+        return None
+
+    step_x = 4 if (x_max - x_min) >= 320 else 2
+    sub = arr_rgb[y_min - 1:y_max + 2, x_min:x_max:step_x]
+    g = (
+        sub[:, :, 0].astype(np.int16) * 3
+        + sub[:, :, 1].astype(np.int16) * 6
+        + sub[:, :, 2].astype(np.int16) * 1
+    ) // 10
+    top_diff = np.abs(g[1:-1, :] - g[:-2, :])
+    bot_diff = np.abs(g[2:, :] - g[1:-1, :])
+    step_diff = np.abs(g[2:, :] - g[:-2, :])
+    edge = np.maximum(np.maximum(top_diff, bot_diff), step_diff)
+    continuity = np.mean(edge >= 4, axis=1)
+    row_std = np.std(g[1:-1, :], axis=1)
+    mean_edge = np.mean(edge, axis=1)
+
+    valid = (continuity >= 0.72) & (row_std <= 20.0)
+    if not np.any(valid):
+        return None
+
+    ys = np.arange(y_min, y_max + 1, dtype=np.float32)
+    scores = (
+        continuity * 100.0
+        - row_std * 0.35
+        + np.minimum(mean_edge, 30.0) * 0.45
+        - np.abs(ys - float(fallback_y)) / float(max(1, H)) * 6.0
+    )
+    scores = np.where(valid, scores, -1e9)
+    return int(y_min + int(np.argmax(scores)))
+
+def detect_wechat_dividers(arr_rgb, base_layout):
+    """
+    微信视觉分割线自动校准引擎（纯 NumPy，<2ms，零新增依赖）：
+    自动定位 chat_start_x / sidebar_w / header_h / input_h 真实像素位置，
+    完美适配手动拖拽分隔条、超宽屏/最大化及 200% DPI 场景；任意边界不达标即自动回退原比例。
+    """
+    global _LAST_CALIBRATED_LOG_KEY
+    if arr_rgb is None or not isinstance(arr_rgb, np.ndarray) or arr_rgb.ndim != 3:
+        return base_layout
+    H, W = arr_rgb.shape[:2]
+    if W < 500 or H < 400 or W != base_layout["total_w_px"] or H != base_layout["total_h_px"]:
+        return base_layout
+
+    sidebar_w = int(base_layout["sidebar_w"])
+    chat_start_x = int(base_layout["chat_start_x"])
+    header_h = int(base_layout["header_h"])
+    input_h = int(base_layout["input_h"])
+    calibrated_fields = []
+
+    # 1. 校准会话列表与聊天区竖向分割线 (chat_start_x)
+    det_chat_x = _find_vertical_divider(
+        arr_rgb,
+        x_min=max(180, int(0.10 * W)),
+        x_max=min(W - 260, int(0.52 * W)),
+        y_min=int(0.15 * H),
+        y_max=int(0.90 * H),
+        fallback_x=chat_start_x,
+    )
+    if det_chat_x is not None and 160 <= det_chat_x <= (W - 240):
+        chat_start_x = det_chat_x
+        calibrated_fields.append("chat_start_x")
+
+    # 2. 校准最左功能图标栏与会话列表竖向分割线 (sidebar_w)
+    det_sidebar_w = _find_vertical_divider(
+        arr_rgb,
+        x_min=max(36, int(0.025 * W)),
+        x_max=min(chat_start_x - 110, max(160, int(0.12 * W))),
+        y_min=int(0.15 * H),
+        y_max=int(0.88 * H),
+        fallback_x=sidebar_w,
+    )
+    if det_sidebar_w is not None and 36 <= det_sidebar_w <= (chat_start_x - 100):
+        sidebar_w = det_sidebar_w
+        calibrated_fields.append("sidebar_w")
+
+    # 3. 校准顶栏标题与聊天气泡区横向分割线 (header_h)
+    right_x1 = min(W - 40, chat_start_x + 20)
+    right_x2 = max(right_x1 + 20, W - 20)
+    det_header_y = _find_horizontal_divider(
+        arr_rgb,
+        x_min=right_x1,
+        x_max=right_x2,
+        y_min=max(36, int(0.04 * H)),
+        y_max=min(220, int(0.16 * H)),
+        fallback_y=header_h,
+    )
+    if det_header_y is not None and 36 <= det_header_y <= int(0.20 * H):
+        header_h = det_header_y
+        calibrated_fields.append("header_h")
+
+    # 4. 校准聊天气泡区与底部输入框横向分割线 (input_h = H - y_div)
+    det_input_y = _find_horizontal_divider(
+        arr_rgb,
+        x_min=right_x1,
+        x_max=right_x2,
+        y_min=max(header_h + 150, int(0.50 * H)),
+        y_max=H - max(70, int(0.08 * H)),
+        fallback_y=H - input_h,
+    )
+    if det_input_y is not None:
+        cand_input_h = H - det_input_y
+        if max(70, int(0.08 * H)) <= cand_input_h <= int(0.48 * H) and (header_h + cand_input_h) < (H - 140):
+            input_h = cand_input_h
+            calibrated_fields.append("input_h")
+
+    # 最终几何一致性护栏
+    if not (sidebar_w < chat_start_x - 100 and chat_start_x < W - 220 and (header_h + input_h) < H - 140):
+        return base_layout
+
+    result = {
+        "sidebar_w": sidebar_w,
+        "chat_start_x": chat_start_x,
+        "header_h": header_h,
+        "input_h": input_h,
+        "total_w_px": W,
+        "total_h_px": H,
+    }
+
+    # 仅在首次检测到显著校准偏移 (>15px) 时记录一次诊断日志，避免刷屏
+    if calibrated_fields:
+        shifted = (
+            abs(chat_start_x - base_layout["chat_start_x"]) > 15
+            or abs(input_h - base_layout["input_h"]) > 15
+            or abs(header_h - base_layout["header_h"]) > 15
+            or abs(sidebar_w - base_layout["sidebar_w"]) > 15
+        )
+        log_key = (W, H, sidebar_w, chat_start_x, header_h, input_h)
+        if shifted and log_key != _LAST_CALIBRATED_LOG_KEY:
+            _LAST_CALIBRATED_LOG_KEY = log_key
+            log(
+                f"📐 [分割线自动校准] {W}x{H} -> "
+                f"sidebar_w={sidebar_w}, chat_start_x={chat_start_x}, "
+                f"header_h={header_h}, input_h={input_h} (命中: {','.join(calibrated_fields)})"
+            )
+    return result
+
+def compute_wechat_layout(W, H, img=None):
     """
     基于微信 PC 客户端原生物理布局结构计算关键区域：
-    无论窗口拉宽、拉高、缩小或最大化，物理像素绝对精准咬合。
+    - 默认按窗口比例计算基线布局（100% 向后兼容）；
+    - 当传入窗口图像/数组 img 时，自动叠加上视觉分割线精准校准并在任意异常下无缝兜底回退。
     """
     sidebar_w = max(55, int(0.055 * W))
     chat_start_x = max(320, int(0.285 * W))
     header_h = max(85, int(0.110 * H))
     input_h = min(220, max(140, int(0.160 * H)))
     
-    return {
+    base_layout = {
         "sidebar_w": sidebar_w,
         "chat_start_x": chat_start_x,
         "header_h": header_h,
@@ -195,8 +581,147 @@ def compute_wechat_layout(W, H):
         "total_w_px": W,
         "total_h_px": H
     }
+    if img is None:
+        return base_layout
+    try:
+        arr_rgb = img if isinstance(img, np.ndarray) else np.asarray(img)
+        return detect_wechat_dividers(arr_rgb, base_layout)
+    except Exception:
+        return base_layout
+
+def get_wechat_roi_boxes(layout):
+    """基于当前 layout 生成顶栏、左侧会话列表、右侧聊天区三个精准 ROI 裁切框 (x1, y1, x2, y2)"""
+    W = int(layout["total_w_px"])
+    H = int(layout["total_h_px"])
+    sidebar_w = int(layout["sidebar_w"])
+    chat_start_x = int(layout["chat_start_x"])
+    header_h = int(layout["header_h"])
+    input_h = int(layout["input_h"])
+
+    header_box = (
+        max(0, chat_start_x - 30),
+        0,
+        min(W, chat_start_x + int(0.80 * (W - chat_start_x))),
+        min(H, header_h + 15),
+    )
+    sidebar_box = (
+        max(0, sidebar_w - 5),
+        max(0, header_h - 5),
+        min(W, chat_start_x + 5),
+        min(H, max(header_h + 20, H - 10)),
+    )
+    chat_box = (
+        max(0, chat_start_x + 5),
+        max(0, header_h + 5),
+        min(W, max(chat_start_x + 25, W - 5)),
+        min(H, max(header_h + 30, H - int(input_h * 0.70) + 10)),
+    )
+    return {
+        "header": header_box,
+        "sidebar": sidebar_box,
+        "chat": chat_box,
+    }
+
+def ocr_crop_roi(img, crop_box, max_w=None, engine=None):
+    """
+    局部 ROI 精准裁剪 OCR，并将识别框自动回投至整窗物理像素坐标系：
+    - 宽度不超过 max_w（或 max_w=None）时保持 100% 原始分辨率识别，保留短词与语音时长细节；
+    - 超宽时仅轻度等比缩放到 max_w，兼顾速度与精度。
+    """
+    if img is None or not crop_box:
+        return []
+    W, H = img.size
+    x1 = max(0, min(W, int(crop_box[0])))
+    y1 = max(0, min(H, int(crop_box[1])))
+    x2 = max(0, min(W, int(crop_box[2])))
+    y2 = max(0, min(H, int(crop_box[3])))
+    if x2 - x1 < 8 or y2 - y1 < 8:
+        return []
+
+    roi = img.crop((x1, y1, x2, y2))
+    rw, rh = roi.size
+    ratio = 1.0
+    if max_w and rw > int(max_w):
+        ratio = float(max_w) / float(rw)
+        roi_in = roi.resize((int(max_w), max(1, int(rh * ratio))), Image.Resampling.BILINEAR)
+    else:
+        roi_in = roi
+
+    runner = engine if engine is not None else ocr_engine
+    res_raw, _ = runner(roi_in)
+    mapped = []
+    for b, txt, sc in (res_raw or []):
+        mapped_box = [[pt[0] / ratio + x1, pt[1] / ratio + y1] for pt in b]
+        mapped.append((mapped_box, txt, sc))
+    return mapped
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, ctypes.c_ssize_t)
+user32.EnumWindows.argtypes = [WNDENUMPROC, ctypes.c_ssize_t]
+user32.EnumWindows.restype = wintypes.BOOL
+
+_WECHAT_PROC_NAMES = {"wechat.exe", "weixin.exe"}
+
+def _get_hwnd_process_name(hwnd):
+    """通过 Win32 原生 API 获取窗口所属进程文件名（小写），失败返回空串"""
+    h_proc = None
+    try:
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        h_proc = kernel32.OpenProcess(0x1000, False, pid.value)
+        if not h_proc:
+            return ""
+        buf_len = wintypes.DWORD(512)
+        buf = ctypes.create_unicode_buffer(buf_len.value)
+        if kernel32.QueryFullProcessImageNameW(h_proc, 0, buf, ctypes.byref(buf_len)):
+            return os.path.basename(buf.value).lower()
+    except Exception:
+        pass
+    finally:
+        if h_proc:
+            try:
+                kernel32.CloseHandle(h_proc)
+            except Exception:
+                pass
+    return ""
+
+class WINDOWPLACEMENT(ctypes.Structure):
+    """Win32 WINDOWPLACEMENT 结构体 (用于读取窗口正常放置位置与尺寸)。"""
+    _fields_ = [
+        ("length", wintypes.UINT),
+        ("flags", wintypes.UINT),
+        ("showCmd", wintypes.UINT),
+        ("ptMinPosition", wintypes.POINT),
+        ("ptMaxPosition", wintypes.POINT),
+        ("rcNormalPosition", wintypes.RECT),
+    ]
+
+
+def _get_window_effective_size(hwnd):
+    """获取窗口有效尺寸：最小化时 GetWindowRect 只返回 157x25 占位矩形，回退到正常放置尺寸。"""
+    try:
+        rect = wintypes.RECT()
+        has_rect = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
+        w_px = (rect.right - rect.left) if has_rect else 0
+        h_px = (rect.bottom - rect.top) if has_rect else 0
+    except Exception:
+        w_px = h_px = 0
+    try:
+        if user32.IsIconic(hwnd):
+            wp = WINDOWPLACEMENT()
+            wp.length = ctypes.sizeof(WINDOWPLACEMENT)
+            if user32.GetWindowPlacement(hwnd, ctypes.byref(wp)):
+                r = wp.rcNormalPosition
+                nw = r.right - r.left
+                nh = r.bottom - r.top
+                if nw > 0 and nh > 0:
+                    return int(nw), int(nh)
+    except Exception:
+        pass
+    return int(w_px), int(h_px)
+
 
 def get_wechat_hwnd():
     ensure_default_desktop()
@@ -205,30 +730,47 @@ def get_wechat_hwnd():
         class_buff = ctypes.create_unicode_buffer(256)
         user32.GetClassNameW(hwnd, class_buff, 256)
         c = class_buff.value
-        if "Qt51514QWindowIcon" in c or "WeChatMainWndForPC" in c:
+        is_wx_v4 = "Qt51514QWindowIcon" in c
+        is_wx_v3 = "WeChatMainWndForPC" in c
+        if is_wx_v4 or is_wx_v3:
+            # 校验进程镜像名，防止误抓其他 Qt5.15.14 第三方软件窗口
+            proc_name = _get_hwnd_process_name(hwnd)
+            if proc_name and proc_name not in _WECHAT_PROC_NAMES:
+                return True
+            if not proc_name and not is_wx_v3:
+                return True
+
             wname = ctypes.create_unicode_buffer(256)
             user32.GetWindowTextW(hwnd, wname, 256)
             t = wname.value
-            # 微信 4.0 伴随空壳代理窗口标题固定为纯英文 "Weixin"
-            is_shell = (t == "Weixin")
-            ver = 4 if "Qt" in c else 3
-            candidates.append((hwnd, ver, t, is_shell))
+            w_px, h_px = _get_window_effective_size(hwnd)
+            area = max(0, w_px) * max(0, h_px)
+            is_vis = bool(user32.IsWindowVisible(hwnd))
+            is_iconic = bool(user32.IsIconic(hwnd))
+
+            # 微信 4.0 空壳代理窗口：标题固定为 "Weixin" 且不可见或尺寸极小（避免误藏英文版微信真实大主窗）
+            is_shell = (t == "Weixin" and (not is_vis or w_px < 300 or h_px < 200))
+            ver = 4 if is_wx_v4 else 3
             if is_shell:
                 try:
                     user32.ShowWindow(hwnd, 0) # SW_HIDE 静默隐藏空壳代理窗口
                 except Exception:
                     pass
+                return True
+
+            # 过滤极小的子浮窗/工具条（保留最小化或离屏主窗）
+            if w_px >= 300 and h_px >= 200:
+                # 优先选标题为 "微信"/"WeChat"/"Weixin" 且面积最大的可见窗口
+                is_main_title = t in ("微信", "WeChat", "Weixin")
+                candidates.append((is_main_title, is_vis, not is_iconic, area, hwnd, ver))
         return True
         
     cb = WNDENUMPROC(enum_proc)
     user32.EnumWindows(cb, 0)
     
-    # 严格优先选取真实主聊天窗口 (排除空壳窗口)
-    real_candidates = [c for c in candidates if not c[3]]
-    if real_candidates:
-        return real_candidates[0][0], real_candidates[0][1]
     if candidates:
-        return candidates[0][0], candidates[0][1]
+        candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
+        return candidates[0][4], candidates[0][5]
     return None, None
 
 def grab_wechat_window(hwnd):
@@ -244,17 +786,18 @@ def grab_wechat_window(hwnd):
         if w <= 0 or h <= 0:
             w, h = 1100, 750
             
-        scale = get_dpi_scale()
+        scale = get_window_dpi_scale(hwnd)
         
         hwnd_dc = None
         mfc_dc = None
         save_bitmap = None
+        old_bitmap = None
         img = None
         try:
             hwnd_dc = user32.GetWindowDC(hwnd)
             mfc_dc = gdi32.CreateCompatibleDC(hwnd_dc)
             save_bitmap = gdi32.CreateCompatibleBitmap(hwnd_dc, w, h)
-            gdi32.SelectObject(mfc_dc, save_bitmap)
+            old_bitmap = gdi32.SelectObject(mfc_dc, save_bitmap)
             
             result = user32.PrintWindow(hwnd, mfc_dc, 2)
             if not result:
@@ -287,6 +830,8 @@ def grab_wechat_window(hwnd):
                 gdi32.GetDIBits(mfc_dc, save_bitmap, 0, h, buf, ctypes.byref(bmi), 0)
                 img = Image.frombuffer('RGBA', (w, h), buf, 'raw', 'BGRA', 0, 1).convert('RGB')
         finally:
+            if old_bitmap and mfc_dc:
+                gdi32.SelectObject(mfc_dc, old_bitmap)
             if save_bitmap:
                 gdi32.DeleteObject(save_bitmap)
             if mfc_dc:
@@ -297,10 +842,18 @@ def grab_wechat_window(hwnd):
         if img and np.array(img).max() > 10:
             return img, rect, scale
         else:
-            # 备用：物理截屏 (仅当在正常屏幕内时)
-            if rect.left > -1000 and rect.top > -1000:
-                bbox = (int(rect.left * scale), int(rect.top * scale), int(rect.right * scale), int(rect.bottom * scale))
-                fallback_img = ImageGrab.grab(bbox=bbox).convert('RGB')
+            # 备用：物理截屏（按虚拟桌面多屏边界判断，支持左/上副屏；进程已 Per-Monitor DPI Aware，直接使用物理坐标不再重乘 scale）
+            vx = user32.GetSystemMetrics(76)
+            vy = user32.GetSystemMetrics(77)
+            vw = user32.GetSystemMetrics(78) or 1920
+            vh = user32.GetSystemMetrics(79) or 1080
+            in_virtual_screen = (
+                rect.right > vx and rect.left < (vx + vw)
+                and rect.bottom > vy and rect.top < (vy + vh)
+            )
+            if in_virtual_screen:
+                bbox = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+                fallback_img = ImageGrab.grab(bbox=bbox, all_screens=True).convert('RGB')
                 return fallback_img, rect, scale
             return img, rect, scale
     except Exception:
@@ -393,10 +946,6 @@ def post_click_client_point(hwnd, client_x, client_y):
     except Exception:
         pass
 
-def click_screen_point(x, y):
-    """开发版兼容保留函数"""
-    pass
-
 # =============================================================================
 # 4. HIGH-PERFORMANCE ROBUST NAME MATCHING & RED BADGE FILTER
 # =============================================================================
@@ -409,98 +958,181 @@ def normalize_for_match(text):
     t_clean = re.sub(r'[\^_\~\-\.\,\'\"\`\*\#\@\!\:\;\|\/\\]', '', t)
     return t_clean
 
+_GROUP_KEYWORDS_RE = re.compile(r'群聊|交流群|互助群|通知群|工作群|家族群|同乡群|部门群')
+_GROUP_TAIL_NAME_RE = re.compile(r'^.{0,6}(?:交流群|互助群|通知群|工作群|家族群|同乡群|部门群|群聊)$')
+_HEADER_TYPING_SUFFIX_RE = re.compile(r'(?:\s*[·•]\s*输入中[.…]*|\s+(?:对方)?正在输入[.…]*)$')
+_FALLBACK_VOICE_DURATION_RE = re.compile(r'^\s*(\d{1,2})\s*["”\'’″′]{1,2}\s*$')
+
+def _has_group_member_count(text):
+    if not text:
+        return False
+    t = str(text).strip()
+    if re.search(r'[\(（]\s*\d+\s*[\)）]\s*$', t):
+        return True
+    name_seg = re.split(r'\s+', t, maxsplit=1)[0]
+    if re.search(r'[\(（]\s*\d+\s*[\)）]$', name_seg):
+        return True
+    parts = re.split(r'\s+', t)
+    for idx in range(1, len(parts)):
+        if re.match(r'^[\(（]\s*\d+\s*[\)）]$', parts[idx]):
+            return True
+    return False
+
 def is_group_chat_name(text):
     if not text:
         return False
     t = str(text).strip()
     # 1. 明确包含群聊关键词
-    if re.search(r'群聊|交流群|互助群|通知群|工作群|家族群|同乡群|部门群', t):
+    if _GROUP_KEYWORDS_RE.search(t):
         return True
-    # 2. 名字末尾紧贴括号人数: 如 '吃喝玩乐(25)' 或 '吃喝玩乐（25）'
-    name_seg = re.split(r'\s+', t, maxsplit=1)[0]
-    if re.search(r'[\(（]\d+[\)）]$', name_seg):
-        return True
-    # 3. 名字与括号人数带空格: 如 '吃喝玩乐 (25)' 或 '吃喝玩乐 (25) 好的' (第2段纯为括号人数)
-    parts = re.split(r'\s+', t)
-    if len(parts) >= 2 and re.match(r'^[\(（]\d+[\)）]$', parts[1]):
-        return True
-    return False
+    # 2. 群人数括号标识: 如 '吃喝玩乐(25)' / '吃喝玩乐 (25) 好的' / '产品 研发 (25)'
+    return _has_group_member_count(t)
 
-def is_name_matched_strict(contact_name, whitelist):
-    if not contact_name or len(str(contact_name).strip()) < 2:
+def is_name_matched_strict(contact_name, whitelist, is_header=False):
+    if not contact_name or not str(contact_name).strip():
         return False, ""
 
+    def _build_fuzzy_prefix_regex(name_clean):
+        tokens = []
+        for ch in name_clean:
+            if ch.isspace():
+                continue
+            low = ch.lower()
+            if low in ('0', 'o'):
+                tokens.append('[0oO]')
+            elif low in ('1', 'i', 'l'):
+                tokens.append('[1iIlL]')
+            elif re.match(r'[\^_\~\-\.\,\'\"\`\*\#\@\!\:\;\|\/\\]', ch):
+                tokens.append(r'[\^_\~\-\.\,\'\"\`\*\#\@\!\:\;\|\/\\]?')
+            else:
+                tokens.append(re.escape(ch))
+        if not tokens:
+            return None
+        return re.compile(r'^\s*' + r'\s*'.join(tokens), re.IGNORECASE)
+
     c_raw = str(contact_name).strip()
-    # 红点数字可能被 OCR 并入行首 (如 "3张三")，生成剥离变体一并参与匹配
+
+    if is_header:
+        # 右栏顶栏模式：顶栏仅含纯联系人/群聊标题（不含消息预览），绝不做空格后缀前缀放行
+        if is_group_chat_name(c_raw):
+            return False, ""
+        c_title = _HEADER_TYPING_SUFFIX_RE.sub('', c_raw).strip()
+        if not c_title:
+            return False, ""
+        has_ellipsis = bool(re.search(r'(?:\.{2,}|…+)$', c_title))
+        c_stem = re.sub(r'(?:\.{2,}|…+)$', '', c_title).strip() if has_ellipsis else c_title
+        norm_title = normalize_for_match(c_title)
+        norm_stem = normalize_for_match(c_stem)
+        if not norm_title:
+            return False, ""
+
+        for t in whitelist:
+            if not isinstance(t, str):
+                continue
+            t_clean = t.strip()
+            if not t_clean:
+                continue
+            norm_w = normalize_for_match(t_clean)
+            if not norm_w:
+                continue
+            if norm_title == norm_w:
+                return True, t_clean
+            # 仅当顶栏实际出现省略号截断（如超长备注 "... / …"）时允许长名前缀匹配
+            if has_ellipsis and len(norm_stem) >= 3 and norm_w.startswith(norm_stem) and len(norm_w) > len(norm_stem):
+                return True, t_clean
+        return False, ""
+
+    # 左栏会话项模式：可能带行首红点计数 (如 "3张三")、消息预览或窄栏省略号
     raw_variants = [c_raw]
     stripped = re.sub(r'^\d{1,2}(?=[^\d])', '', c_raw).strip()
-    if stripped and len(stripped) >= 2 and stripped != c_raw:
+    if stripped and stripped != c_raw:
         raw_variants.append(stripped)
 
     for r in raw_variants:
-        # 群聊防火墙：精准检测群人数标识 (如 "(25)"、" (25)") 与群关键词，排除消息预览中的量词数字 (如 "(2)楼"、"(5)分")
-        if is_group_chat_name(r):
+        # 群人数括号标识始终硬拦截，无论是否命中白名单前缀
+        if _has_group_member_count(r):
             return False, ""
 
     for r in raw_variants:
+        has_ellipsis = bool(re.search(r'(?:\.{2,}|…+)$', r))
+        r_stem = re.sub(r'(?:\.{2,}|…+)$', '', r).strip() if has_ellipsis else r
         norm_ocr = normalize_for_match(r)
+        norm_stem = normalize_for_match(r_stem)
         if not norm_ocr:
             continue
 
         for t in whitelist:
+            if not isinstance(t, str):
+                continue
             t_clean = t.strip()
-            if not t_clean:
+            if not t_clean or is_group_chat_name(t_clean):
                 continue
 
             norm_w = normalize_for_match(t_clean)
             if not norm_w:
                 continue
-            # 1. 严格全等
+            # 1. 严格全等（允许白名单中显式配置的单字好友如 "妈"/"爸" 精确全等匹配）
             if norm_ocr == norm_w:
                 return True, t_clean
-            # 2. 前缀精准匹配（例如会话行 "张三 好的收到" / "张三 [图片]" 必须以好友名字开头）
-            #    越配防护：原文中名字后紧跟普通字符（字母/数字/汉字，即疑似更长的另一个名字，
-            #    如白名单"张三"遇到"张三丰"/"张三丰大碗面"）时一律拒绝命中防止串发；
-            #    仅当名字后为空白/标点/结尾（真·名+预览分隔）才放行
+            # 单字好友仅允许精确全等，不做前缀或截断容错以防串发
+            if len(norm_w) < 2 or len(norm_ocr) < 2:
+                continue
+            # 2. 左栏前缀精准匹配（例如 "张三 好的收到" / "张三 [图片]" / "张三 明天群聊里说"）
             if norm_ocr.startswith(norm_w):
                 m = re.match(re.escape(t_clean), r, re.IGNORECASE)
-                if m:
-                    tail = r[m.end():]
-                    if tail and re.match(r'[0-9A-Za-z\u4e00-\u9fff]', tail[0]):
-                        continue
+                if not m:
+                    fuzzy_re = _build_fuzzy_prefix_regex(t_clean)
+                    m = fuzzy_re.match(r) if fuzzy_re else None
+                if not m:
+                    continue
+                tail = r[m.end():]
+                if tail and re.match(r'[0-9A-Za-z\u4e00-\u9fff_\-\.]', tail[0]):
+                    continue
+                # 若尾部紧跟的是独立短群名（如 "张三 工作群"），拒绝防误点进群；
+                # 若是私聊消息预览中自然提及（如 "张三 明天群聊里说"），正常放行不误伤
+                tail_s = tail.strip()
+                if tail_s and _GROUP_TAIL_NAME_RE.match(tail_s):
+                    continue
                 return True, t_clean
-            # 3. 极小截断容错（仅当 OCR 极轻微少识别尾部 1 个字符时允许）
-            if norm_w.startswith(norm_ocr) and len(norm_w) <= len(norm_ocr) + 1:
-                return True, t_clean
+            # 3. 窄栏长名截断容错：有省略号需 >=3 字，无省略号仅允许 >=6 字长名少 1 字（杜绝 4 字短名误配 5 字白名单）
+            if has_ellipsis and len(norm_stem) >= 3 and norm_w.startswith(norm_stem) and len(norm_w) > len(norm_stem):
+                if not is_group_chat_name(r):
+                    return True, t_clean
+            if (not has_ellipsis) and len(norm_ocr) >= 6 and norm_w.startswith(norm_ocr) and len(norm_w) <= len(norm_ocr) + 1:
+                if not is_group_chat_name(r):
+                    return True, t_clean
 
     return False, ""
 
-def has_red_badge_by_text_anchor(arr, text_box, layout):
+def has_red_badge_by_text_anchor(arr, text_box, layout, scale=1.0):
     """
-    【高精度动态几何锚定红点算法】：
-    以 OCR 识别出的好友名字文字 Box 为基准，自适应覆盖头像右上角红点与数字红圈区域！
+    【高精度动态几何锚定红点算法（高 DPI 自适应 + 非对称纵窗防红衣误触）】：
+    以 OCR 识别出的好友名字文字 Box 为基准，按窗口实时 DPI 缩放覆盖头像右上角红点与数字红圈区域；
+    水平左边界卡在 sidebar_w 以内，垂直仅覆盖昵称顶边 -18*s ~ +8*s 避开头像中下部红衣误触。
     """
-    total_w = layout["total_w_px"]
     total_h = layout["total_h_px"]
-    
+    sidebar_w = int(layout.get("sidebar_w", 0) or 0)
+    s = max(1.0, min(3.0, float(scale or 1.0)))
+
     # 获取联系人文字左边缘与顶部坐标
     txt_left_x = min(pt[0] for pt in text_box)
     txt_top_y = min(pt[1] for pt in text_box)
-    
-    # 拓宽头像右上角红点与数字红圈采样空间 (txt_left_x - 36 ~ txt_left_x - 3)
-    x1 = max(0, int(txt_left_x - 36))
-    x2 = max(0, int(txt_left_x - 3))
-    y1 = max(0, int(txt_top_y - 20))
-    y2 = min(total_h, int(txt_top_y + 20))
-    
+
+    # 按 DPI 比例缩放头像右上角红点与数字红圈采样空间 (x: -36*s ~ -3*s，y: -18*s ~ +8*s)
+    x1 = max(sidebar_w, int(round(txt_left_x - 36.0 * s)))
+    x2 = max(x1, int(round(txt_left_x - 3.0 * s)))
+    y1 = max(0, int(round(txt_top_y - 18.0 * s)))
+    y2 = min(total_h, int(round(txt_top_y + 8.0 * s)))
+
     patch = arr[y1:y2, x1:x2]
     if patch.size == 0:
         return False
-        
-    # 微信原生高纯度亮红色判定 (红像素点数 >= 15，转 int 彻底杜绝 uint8 回绕溢出)
+
+    # 微信原生高纯度亮红色判定（阈值随面积按 15 * s^2 同步缩放，100% 屏保持 15px）
+    min_red_px = max(15, int(round(15.0 * s * s)))
     pr, pg, pb = patch[:, :, 0].astype(int), patch[:, :, 1].astype(int), patch[:, :, 2].astype(int)
     red_mask = (pr >= 200) & (pg <= 110) & (pb <= 110) & (pr > pg + 65)
-    return np.sum(red_mask) >= 15
+    return int(np.sum(red_mask)) >= min_red_px
 
 def extract_active_chat_title(res, layout):
     """
@@ -517,8 +1149,8 @@ def extract_active_chat_title(res, layout):
         cy = (b[0][1] + b[2][1]) / 2.0
         t_clean = txt.strip()
         
-        # 严格限制在顶栏左侧区域（排除右上角窗口控制按钮与杂字）
-        if (chat_start_x - 30) <= cx <= (chat_start_x + int(0.42 * (total_w - chat_start_x))) and cy <= header_h:
+        # 限制在顶栏非按钮区域（放宽至 0.78 以完整捕获长群名末尾的 (人数)，同时排除右上角窗口按钮）
+        if (chat_start_x - 30) <= cx <= (chat_start_x + int(0.78 * (total_w - chat_start_x))) and cy <= header_h:
             if t_clean in ["最小化", "最大化", "关闭", "设置", "聊天信息", "搜索", "表情", "发送", "文件", "截图", "语音聊天", "视频聊天", "…", "...", "口", "-", "x", "X"]:
                 continue
             title_candidates.append((cx, t_clean))
@@ -531,10 +1163,22 @@ def extract_active_chat_title(res, layout):
 # 5. CHROMATIC BUBBLE PARSER & MULTI-LINE AGGREGATION
 # =============================================================================
 BUILTIN_IGNORED_KEYWORDS = [
-    "按住鼠标", "语音输入文字", "按住说话", "按Enter发送", "按Ctrl+Enter发送", "发送(S)"
+    "按住鼠标", "语音输入文字", "按住说话", "按Enter发送", "按Ctrl+Enter发送", "发送(S)",
+    "转换中", "正在转换", "撤回了一条消息", "以下为新消息"
 ]
 
-def parse_chat_bubbles_chromatic(res, img_rgb, layout, ignored_keywords=None, skip_voice_duration=False):
+_SYSTEM_TIME_RE = re.compile(
+    r'^(?:'
+    r'(?:昨天|前天|今天|星期[一二三四五六日天]|周[一二三四五六日天]|上午|下午|凌晨|中午|晚上|傍晚)\s*\d{1,2}:\d{2}'
+    r'|\d{4}年\d{1,2}月\d{1,2}日(?:\s*(?:上午|下午|凌晨|中午|晚上)?\s*\d{1,2}:\d{2})?'
+    r'|\d{1,2}月\d{1,2}日(?:\s*(?:上午|下午|凌晨|中午|晚上)?\s*\d{1,2}:\d{2})?'
+    r'|\d{1,2}:\d{2}'
+    r'|\d{1,2}/\d{2}'
+    r'|\d{4}-\d{2}-\d{2}(?:\s+\d{1,2}:\d{2})?'
+    r')$'
+)
+
+def parse_chat_bubbles_chromatic(res, img_rgb, layout, ignored_keywords=None, skip_voice_duration=True):
     arr = np.array(img_rgb)
     W, H = img_rgb.size
     chat_start_x = layout["chat_start_x"]
@@ -556,7 +1200,7 @@ def parse_chat_bubbles_chromatic(res, img_rgb, layout, ignored_keywords=None, sk
         if not c_clean:
             continue
             
-        # 排除系统原生 UI 提示词与屏蔽词（如鼠标悬停输入框时弹出的“按住鼠标 语音输入文字”等）
+        # 排除系统原生 UI 提示词与屏蔽词（如鼠标悬停输入框提示、语音“转换中...”、撤回灰条等）
         if any(bad in c_clean for bad in all_ignored):
             continue
             
@@ -566,7 +1210,7 @@ def parse_chat_bubbles_chromatic(res, img_rgb, layout, ignored_keywords=None, sk
         
         # 严格限定在主聊天气泡区域 (顶部避开标题栏 + 15px，底部避开输入工具栏)
         if cx > (chat_start_x + 15) and (header_h + 15) < cy < (H - int(input_h * 0.70)):
-            if re.match(r'^\d{1,2}:\d{2}$', c_clean) or re.match(r'^\d{1,2}/\d{2}$', c_clean) or re.match(r'^\d{4}-\d{2}-\d{2}', c_clean):
+            if _SYSTEM_TIME_RE.match(c_clean):
                 continue
             if c_clean in ["昨天", "前天", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日", "查看更多消息", "重新编辑", "发送"]:
                 continue
@@ -574,8 +1218,12 @@ def parse_chat_bubbles_chromatic(res, img_rgb, layout, ignored_keywords=None, sk
                 continue
             if "拍了拍" in c_clean:
                 continue
-            if skip_voice_duration and mv_engine is not None and mv_engine.is_voice_duration_text(c_clean)[0]:
-                continue
+            if skip_voice_duration:
+                if mv_engine is not None and mv_engine.is_voice_duration_text(c_clean)[0]:
+                    continue
+                m_vd = _FALLBACK_VOICE_DURATION_RE.match(c_clean)
+                if m_vd and 1 <= int(m_vd.group(1)) <= 60:
+                    continue
                 
             # 采样气泡底色 (外扩采样)
             min_x = max(0, int(min(pt[0] for pt in b) - 15))
@@ -584,6 +1232,8 @@ def parse_chat_bubbles_chromatic(res, img_rgb, layout, ignored_keywords=None, sk
             max_y = min(H, int(max(pt[1] for pt in b) + 8))
             
             patch = arr[min_y:max_y, min_x:max_x]
+            if patch.size == 0:
+                continue
             pr, pg, pb = patch[:, :, 0].astype(int), patch[:, :, 1].astype(int), patch[:, :, 2].astype(int)
             green_mask = (pg > pr + 18) & (pg > pb + 18) & (pg > 45)
             has_green_bg = np.sum(green_mask) > 15
@@ -595,7 +1245,8 @@ def parse_chat_bubbles_chromatic(res, img_rgb, layout, ignored_keywords=None, sk
             is_incoming = (not has_green_bg) and (box_left < (chat_start_x + int(0.55 * (W - chat_start_x))))
             raw_lines.append((cy, box_left, box_right, is_incoming, c_clean))
             
-    raw_lines.sort(key=lambda x: x[0])
+    # 按行聚类后从左到右排序，避免同一行被 OCR 拆成两框时倒序拼接
+    raw_lines.sort(key=lambda x: (round(x[0] / 14.0), x[1]))
     
     # 智能多行气泡垂直合并 (< 40px)
     merged_bubbles = []
@@ -643,42 +1294,98 @@ def extract_pending_incoming_messages(chat_bubbles):
 def clean_ai_reply(reply):
     if not reply:
         return ""
-    reply = re.sub(r'<think>.*?</think>', '', reply, flags=re.DOTALL)
-    reply = re.sub(r'^[（(][^）)]*[）)]\s*', '', reply)
-    reply = re.sub(r'\s*[（(][^）)]*[）)]$', '', reply)
-    reply = re.sub(r'[*_#`]', '', reply)
+    # 1. 剥离闭合及截断未闭合的 <think> 推理链，防止思维草稿泄露给好友
+    reply = re.sub(r'<think>.*?</think>', '', reply, flags=re.DOTALL | re.IGNORECASE)
+    reply = re.sub(r'<think>.*$', '', reply, flags=re.DOTALL | re.IGNORECASE)
+    # 2. 仅清理成对 Markdown 语法与标题前缀，不误伤正文中的 user_name / 2*3=6 / URL
+    reply = re.sub(r'(?m)^\s{0,3}#{1,6}\s+', '', reply)
+    reply = re.sub(r'\*\*(.+?)\*\*', r'\1', reply, flags=re.DOTALL)
+    reply = re.sub(r'__(.+?)__', r'\1', reply, flags=re.DOTALL)
+    reply = re.sub(r'`([^`]+)`', r'\1', reply)
     reply = reply.strip()
-    if reply.startswith(('"', '“')) and reply.endswith(('"', '”')):
-        reply = reply[1:-1].strip()
+    # 3. 仅当整条回复被成对引号包裹时剥离（保留正文内正常括号说明如 "明天见（大概8点）"）
+    if (reply.startswith('"') and reply.endswith('"')) or (reply.startswith('“') and reply.endswith('”')):
+        if len(reply) >= 2:
+            reply = reply[1:-1].strip()
     return reply
 
+def resolve_friend_persona(cfg, sender):
+    """按好友备注名解析千人千面专属人设，支持去空格/忽略大小写容错及「默认」兜底。"""
+    fp = cfg.get("friend_personas")
+    if not isinstance(fp, dict) or not fp:
+        return "", None, False
+
+    target = str(sender or "").strip()
+    if target:
+        # 1. 精确匹配
+        val = fp.get(target)
+        if isinstance(val, str) and val.strip():
+            return val.strip(), target, False
+        # 2. 去首尾空格匹配
+        for k, v in fp.items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip() == target and v.strip():
+                return v.strip(), k.strip(), False
+        # 3. 忽略大小写匹配（兼容英文备注/昵称大小写差异）
+        target_low = target.lower()
+        for k, v in fp.items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip().lower() == target_low and v.strip():
+                return v.strip(), k.strip(), False
+
+    # 4. 兜底匹配「默认」键
+    for k, v in fp.items():
+        if isinstance(k, str) and isinstance(v, str) and k.strip() == "默认" and v.strip():
+            return v.strip(), "默认", True
+
+    return "", None, False
+
 def generate_ai_reply(sender, message_content, images=None):
+    global _LAST_GEN_ERROR_KIND, _LAST_NO_KEY_LOG_TS
+    _LAST_GEN_ERROR_KIND = None
     cfg = load_config()
     now_time = time.strftime("%H:%M")
-    
+
     custom_prompt = (cfg.get("system_prompt") or "").strip()
-    persona_desc = ((cfg.get("friend_personas") or {}).get(sender) or "").strip()
-    
+    persona_desc, matched_key, is_default_fallback = resolve_friend_persona(cfg, sender)
+
+    output_rule = (
+        "【微信输出底线】：只输出最终发给对方的一段自然微信口语；"
+        "禁止括号心理或动作描写，禁止 Markdown 符号与分点列表，禁止透露 AI 或机器人身份。"
+    )
+
+    if persona_desc and not is_default_fallback:
+        log(f"🎭 [千人千面] 已为【{sender}】命中专属人设（键：{matched_key}）")
+    elif persona_desc and is_default_fallback:
+        log(f"🎭 [千人千面] 好友【{sender}】未单独配置，已回落【默认】人设")
+
     if custom_prompt:
-        if persona_desc:
+        if persona_desc and not is_default_fallback:
             system_prompt = (
                 f"{custom_prompt}\n"
                 f"【当前互动好友】：好友【{sender}】，当前时间{now_time}。\n"
-                f"【该好友专属人设】：{persona_desc}\n"
-                f"【对话规则】：直接输出发给对方的一句中文，口语化自然、简练得体。严禁括号描写心理活动，严禁透露AI身份。"
+                f"【该好友专属人设（最高优先级）】：{persona_desc}\n"
+                f"【优先级规则】：若上述【该好友专属人设】的称呼、关系定位或语气风格与前文全局人设存在冲突，"
+                f"必须严格以【该好友专属人设】为准覆盖执行，仅继承通用的去AI味与防暴露底线。\n"
+                f"{output_rule}"
+            )
+        elif persona_desc and is_default_fallback:
+            system_prompt = (
+                f"{custom_prompt}\n"
+                f"【当前互动好友】：好友【{sender}】，当前时间{now_time}。\n"
+                f"【默认好友人设补充】：{persona_desc}\n"
+                f"{output_rule}"
             )
         else:
             system_prompt = (
                 f"{custom_prompt}\n"
                 f"【当前互动好友】：好友【{sender}】，当前时间{now_time}。\n"
-                f"【对话规则】：直接输出发给对方的一句中文，口语化自然、简练得体。严禁括号描写心理活动，严禁透露AI身份。"
+                f"{output_rule}"
             )
     else:
-        fallback_persona = persona_desc or "幽默风趣、随和自然的真实好友"
+        fallback_persona = persona_desc or "自然随和、有来有回的真人微信好友"
         system_prompt = (
-            f"你现在是微信账号的主人本人（真实真人），正在微信上与好友【{sender}】聊天。当前时间是{now_time}。\n"
+            f"你就是微信账号的主人本人（真实真人），正在用手机与好友【{sender}】微信聊天，当前时间{now_time}。\n"
             f"【专属人设风格】：{fallback_persona}\n"
-            f"【对话规则】：直接输出发给对方的一句中文，口语化自然、简练得体。严禁括号描写心理活动，严禁透露AI身份。"
+            f"{output_rule}"
         )
     
     # 个人知识库检索增强（热加载、全程异常兜底，不影响原有稳定回复链路）
@@ -703,14 +1410,19 @@ def generate_ai_reply(sender, message_content, images=None):
                 log(f"⚠️ [知识库检索异常，已降级为常规回复] {e}")
 
     oa = cfg.get("openai_api") or {}
-    api_base = str(cfg.get("api_url") or oa.get("api_base") or "https://api.xiaomimimo.com/v1").strip().rstrip("/")
+    # 优先读取 GUI 维护的 openai_api.*，仅当为空时兼容遗留顶层键
+    api_base = str(oa.get("api_base") or cfg.get("api_url") or "https://api.xiaomimimo.com/v1").strip().rstrip("/")
     url = api_base if api_base.endswith("/chat/completions") else f"{api_base}/chat/completions"
-    key = cfg.get("api_key") or oa.get("api_key") or ""
-    model = cfg.get("api_model") or oa.get("model") or "mimo-v2.6-flash"
+    key = oa.get("api_key") or cfg.get("api_key") or ""
+    model = oa.get("model") or cfg.get("api_model") or "mimo-v2.6-flash"
     temperature = cfg_float(oa, "temperature", 0.7)
     
     if not key or not url:
-        log("⚠️ [未配置 API Key] 未检测到 API Key，跳过自动回复。请先在控制中心【AI 引擎设置】中配置有效 Key！")
+        _LAST_GEN_ERROR_KIND = "no_key"
+        now_k = time.time()
+        if (now_k - _LAST_NO_KEY_LOG_TS) >= 30.0:
+            _LAST_NO_KEY_LOG_TS = now_k
+            log("⚠️ [未配置 API Key] 未检测到 API Key，暂缓自动回复。请先在控制中心【AI 引擎设置】中配置有效 Key（保存后将自动恢复）！")
         return ""
         
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
@@ -737,9 +1449,6 @@ def generate_ai_reply(sender, message_content, images=None):
         if res.status_code == 200:
             reply = res.json()["choices"][0]["message"]["content"]
             cleaned = clean_ai_reply(reply)
-            history.append({"role": "user", "content": history_user_summary})
-            history.append({"role": "assistant", "content": cleaned})
-            API_CONVERSATION_HISTORY[sender] = history[-10:]
             return cleaned
         elif has_images and res.status_code in (400, 422):
             log(f"⚠️ [多模态视觉受阻 HTTP {res.status_code}] 当前模型 ({model}) 可能不支持图片输入：{res.text[:120]}")
@@ -749,16 +1458,30 @@ def generate_ai_reply(sender, message_content, images=None):
                 res2 = requests.post(url, headers=headers, json={"model": model, "messages": messages, "temperature": temperature}, timeout=12)
                 if res2.status_code == 200:
                     cleaned = clean_ai_reply(res2.json()["choices"][0]["message"]["content"])
-                    history.append({"role": "user", "content": message_content})
-                    history.append({"role": "assistant", "content": cleaned})
-                    API_CONVERSATION_HISTORY[sender] = history[-10:]
                     return cleaned
+                else:
+                    log(f"⚠️ [降级纯文本请求失败 HTTP {res2.status_code}] {res2.text[:100]}")
         else:
             log(f"⚠️ [API HTTP {res.status_code}] {res.text[:100]}")
     except Exception as e:
         log(f"⚠️ [API 请求异常] {e}")
-        
+
+    _LAST_GEN_ERROR_KIND = "api_error"
     return ""
+
+def record_conversation_turn(sender, message_content, images, assistant_reply):
+    """仅在消息实际发送成功且回复非空后记录多轮历史，避免发送失败重试污染上下文"""
+    cleaned = (assistant_reply or "").strip()
+    if not sender or not cleaned:
+        return
+    if images:
+        user_summary = f"[发来{len(images)}张图片] {message_content}".strip() if message_content else f"[发来{len(images)}张图片]"
+    else:
+        user_summary = (message_content or "").strip() or "[空消息]"
+    history = list(API_CONVERSATION_HISTORY.get(sender, []))
+    history.append({"role": "user", "content": user_summary})
+    history.append({"role": "assistant", "content": cleaned})
+    _lru_set(API_CONVERSATION_HISTORY, sender, history[-10:])
 
 def count_green_bubble_metrics(img, layout):
     """
@@ -829,12 +1552,45 @@ def verify_diff_bubble_success(img_pre, img_post, layout):
     pre_tot, pre_bot = count_green_bubble_metrics(img_pre, layout)
     post_tot, post_bot = count_green_bubble_metrics(img_post, layout)
     
-    # 判定规则：满足任一合法增量特征即证明新气泡生成
+    # 判定规则：满足底部高速增量特征即证明新气泡生成
     has_bottom_anchor_spawn = (post_bot >= 40 and (post_bot - pre_bot) >= 30)
     has_total_green_growth = ((post_tot - pre_tot) >= 50)
     
     if has_bottom_anchor_spawn or has_total_green_growth:
         return True
+
+    # 兼容新会话/短会话（消息位于聊天区上方，底部 220px 仍为空白）与底部长绿气泡被顶出的场景：
+    # 对比全聊天区右侧“发送前非绿、发送后变为微信绿底”的新增聚集像素块，绝不受旧气泡干扰
+    try:
+        if arr_pre.shape == arr_post.shape and arr_pre.ndim == 3:
+            H, W = arr_post.shape[:2]
+            chat_start_x = int(layout.get("chat_start_x", 320))
+            header_h = int(layout.get("header_h", 70))
+            input_h = int(layout.get("input_h", 140))
+            y1 = max(0, header_h + 8)
+            y2 = min(H, max(y1 + 1, H - input_h + 5))
+            x1 = min(W - 1, max(0, int(chat_start_x + 0.35 * (W - chat_start_x))))
+            x2 = min(W, max(x1 + 1, W - 10))
+            p_pre = arr_pre[y1:y2, x1:x2]
+            p_post = arr_post[y1:y2, x1:x2]
+            if p_pre.size > 0 and p_post.size > 0:
+                g_pre = (
+                    (p_pre[:, :, 1].astype(int) > p_pre[:, :, 0].astype(int) + 18)
+                    & (p_pre[:, :, 1].astype(int) > p_pre[:, :, 2].astype(int) + 18)
+                    & (p_pre[:, :, 1].astype(int) > 45)
+                )
+                g_post = (
+                    (p_post[:, :, 1].astype(int) > p_post[:, :, 0].astype(int) + 18)
+                    & (p_post[:, :, 1].astype(int) > p_post[:, :, 2].astype(int) + 18)
+                    & (p_post[:, :, 1].astype(int) > 45)
+                )
+                spawn_mask = g_post & (~g_pre)
+                # 要求至少连续 5 行出现较宽的新绿底像素带且总量 >= 60，杜绝抗锯齿/噪点误判
+                row_counts = np.sum(spawn_mask, axis=1)
+                if int(np.sum(spawn_mask)) >= 60 and int(np.sum(row_counts >= 8)) >= 5:
+                    return True
+    except Exception:
+        pass
     return False
 
 def safe_clipboard_copy(text, retries=3, delay=0.03):
@@ -869,31 +1625,22 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply):
         return False
         
     cur_W, cur_H = img_now.size
-    cur_layout = compute_wechat_layout(cur_W, cur_H)
+    cur_layout = compute_wechat_layout(cur_W, cur_H, img_now)
+    cur_rois = get_wechat_roi_boxes(cur_layout)
     
-    # 极速轻量 OCR 顶栏与左侧列表
-    target_w = 1000
-    downscale_ratio = 1000.0 / cur_W if cur_W > 1100 else 1.0
-    if downscale_ratio < 1.0:
-        img_for_ocr = img_now.resize((target_w, int(cur_H * downscale_ratio)), Image.Resampling.BILINEAR)
-        res_raw, _ = ocr_engine(img_for_ocr)
-        res_now = []
-        for b, txt, sc in (res_raw or []):
-            mapped_box = [[pt[0] / downscale_ratio, pt[1] / downscale_ratio] for pt in b]
-            res_now.append((mapped_box, txt, sc))
-    else:
-        res_now, _ = ocr_engine(img_now)
-        
-    cur_title = extract_active_chat_title(res_now, cur_layout)
-    is_right_target = is_name_matched_strict(cur_title, [target])[0] if cur_title else False
+    # 阶段 1（95%+ 极速路径）：仅裁切顶栏标题区 100% 原始分辨率 OCR（免整窗扫描，兼容 200% DPI）
+    res_hdr_now = ocr_crop_roi(img_now, cur_rois["header"], max_w=1400)
+    cur_title = extract_active_chat_title(res_hdr_now, cur_layout)
+    is_right_target = is_name_matched_strict(cur_title, [target], is_header=True)[0] if cur_title else False
     
-    # 若顶栏不是目标好友，触发智能重定向
+    # 阶段 2（仅当顶栏不是目标好友时，按需补跑左侧会话列表 ROI 重定向纠偏）
     if not is_right_target:
         log(f"⚠️ [发送前纠偏] 检测到窗口偏离（当前为【{cur_title or '非目标'}】），正在重定向锁定【{target}】...")
+        res_sb_now = ocr_crop_roi(img_now, cur_rois["sidebar"], max_w=800)
         found_cand_y = None
         sidebar_w = cur_layout["sidebar_w"]
         chat_start_x = cur_layout["chat_start_x"]
-        for b, txt, sc in (res_now or []):
+        for b, txt, sc in res_sb_now:
             cx = (b[0][0] + b[1][0]) / 2.0
             cy = (b[0][1] + b[2][1]) / 2.0
             if sidebar_w <= cx <= chat_start_x and (cur_layout["header_h"] + 5) <= cy <= (cur_H - 20):
@@ -902,22 +1649,23 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply):
                     break
                     
         if found_cand_y is not None:
-            post_click_client_point(hwnd, int(0.16 * cur_W), int(found_cand_y))
+            click_x = int(sidebar_w + 0.45 * (chat_start_x - sidebar_w))
+            post_click_client_point(hwnd, click_x, int(found_cand_y))
             time.sleep(0.30)  # 等待 Qt5 完成右侧视窗切换渲染
-            # 🔥 纠偏后二次核验：重新抓图 OCR 顶栏，绝不盲信点击一定生效（防串发红线）
+            # 🔥 纠偏后二次核验：重新抓图仅裁切顶栏 ROI 复核，绝不盲信点击一定生效（防串发红线）
             img_chk, _, _ = grab_wechat_window(hwnd)
             if not img_chk:
                 log(f"🚫 [安全熔断] 纠偏后无法抓图复核顶栏，放弃本次发送防串发！")
                 return False
             chk_W, chk_H = img_chk.size
-            chk_layout = compute_wechat_layout(chk_W, chk_H)
-            hdr = img_chk.crop((0, 0, chk_W, int(chk_layout["header_h"] + 15)))
-            res_hdr_raw, _ = ocr_engine(hdr)
-            res_hdr = [([[pt[0], pt[1]] for pt in b], txt, sc) for b, txt, sc in (res_hdr_raw or [])]
+            chk_layout = compute_wechat_layout(chk_W, chk_H, img_chk)
+            chk_rois = get_wechat_roi_boxes(chk_layout)
+            res_hdr = ocr_crop_roi(img_chk, chk_rois["header"], max_w=1400)
             chk_title = extract_active_chat_title(res_hdr, chk_layout)
-            if not (chk_title and is_name_matched_strict(chk_title, [target])[0]):
+            if not (chk_title and is_name_matched_strict(chk_title, [target], is_header=True)[0]):
                 log(f"🚫 [安全熔断] 纠偏后顶栏仍为【{chk_title or '非目标'}】，点击未生效，放弃本次发送防串发！")
                 return False
+            cur_W, cur_H, cur_layout = chk_W, chk_H, chk_layout
             log(f"🎯 [后台静默纠偏] 已重新切入【{target}】聊天视窗（顶栏复核通过）")
         else:
             log(f"🚫 [安全熔断] 未在列表中定位到目标【{target}】，放弃本次发送以防串发！")
@@ -959,9 +1707,9 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply):
             continue
             
         # 4. 动态自适应几何坐标模拟点击输入框聚焦 (0 鼠标物理移动)
-        # 根据动态高度与 input_h 计算垂直安全中心，避开底部图标栏与顶部视窗分割线
+        # 根据校准后的 chat_start_x 与 input_h 计算安全中心，避开底部图标栏与顶部视窗分割线
         input_safe_y = int(cur_H - cur_layout["input_h"] * 0.55)
-        input_safe_x = int(0.55 * cur_W)
+        input_safe_x = int(cur_layout["chat_start_x"] + 0.40 * (cur_W - cur_layout["chat_start_x"]))
         post_click_client_point(hwnd, input_safe_x, input_safe_y)
         time.sleep(0.03)
         
@@ -1022,8 +1770,23 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply):
 # 7. 左右双轨协同感知引擎 (DUAL-TRACK COLLABORATIVE ENGINE)
 # =============================================================================
 def scan_and_reply_wechat(hwnd):
-    global LAST_CHAT_HASH, LAST_SIDEBAR_HASH, LAST_FULL_SCAN_TIME
+    global LAST_CHAT_HASH, LAST_SIDEBAR_HASH, LAST_HEADER_HASH, LAST_FULL_SCAN_TIME
+    global LAST_LAYOUT_KEY, LAST_HEADER_OCR, LAST_SIDEBAR_OCR, LAST_CHAT_OCR
+    global _WECHAT_ICONIC_PAUSED
     ensure_default_desktop()
+    # 微信被最小化时客户区不渲染 (GetWindowRect 只剩 157x25 占位)，此时无图可抓，直接跳过本轮，
+    # 严禁擅自后台强行 SW_RESTORE 打断用户操作。
+    try:
+        if user32.IsIconic(hwnd):
+            if not _WECHAT_ICONIC_PAUSED:
+                _WECHAT_ICONIC_PAUSED = True
+                log("⏸️ [暂停监听] 检测到微信已被最小化，AI 暂缓抓图回复（还原微信或点「隐藏微信至离屏」即可恢复）。")
+            return
+        if _WECHAT_ICONIC_PAUSED:
+            _WECHAT_ICONIC_PAUSED = False
+            log("▶️ [恢复监听] 微信窗口已还原/离屏，AI 自动回复已恢复运行。")
+    except Exception:
+        pass
     cfg = load_config()
     
     img_wechat, rect, scale = grab_wechat_window(hwnd)
@@ -1034,19 +1797,24 @@ def scan_and_reply_wechat(hwnd):
     if W <= 100 or H <= 100:
         return
         
-    layout = compute_wechat_layout(W, H)
     arr_wechat = np.array(img_wechat)
+    layout = compute_wechat_layout(W, H, arr_wechat)
+    rois = get_wechat_roi_boxes(layout)
     
     # -------------------------------------------------------------------------
-    # ⚡ 像素级动态感知哨兵 (Pixel Sentinel: 20ms 极速变动感知，消灭 18s OCR 空转)
+    # ⚡ 三轨像素级动态感知哨兵 (Pixel Sentinel + 分轨 ROI 哈希缓存，零无效 OCR 空转)
     # -------------------------------------------------------------------------
-    crop_x1 = max(330, int(layout["chat_start_x"] + 10))
+    crop_x1 = max(0, int(layout["chat_start_x"] + 10))
     crop_y1 = max(0, int(layout["header_h"] + 10))
     crop_x2 = min(W, int(W - 5))
     crop_y2 = min(H, int(H - int(layout["input_h"] * 0.70)))
     
     chat_patch = arr_wechat[crop_y1:crop_y2, crop_x1:crop_x2]
     curr_chat_hash = hashlib.md5(chat_patch.tobytes()).hexdigest()
+    
+    hdr_x1, hdr_y1, hdr_x2, hdr_y2 = rois["header"]
+    header_patch = arr_wechat[hdr_y1:hdr_y2, hdr_x1:hdr_x2]
+    curr_header_hash = hashlib.md5(header_patch.tobytes()).hexdigest()
     
     sidebar_patch = arr_wechat[:, :layout["chat_start_x"]]
     sr, sg, sb = sidebar_patch[:, :, 0].astype(int), sidebar_patch[:, :, 1].astype(int), sidebar_patch[:, :, 2].astype(int)
@@ -1055,30 +1823,58 @@ def scan_and_reply_wechat(hwnd):
     
     curr_sidebar_hash = hashlib.md5(sidebar_patch.tobytes()).hexdigest()
     now_ts = time.time()
+
+    # 定期淘汰超过 90 秒的过期重试记录，避免重试字典残留导致像素哨兵快路径永久失效
+    if SEND_FAIL_RETRY:
+        expired_retries = [
+            k for k, v in SEND_FAIL_RETRY.items()
+            if (now_ts - (v[1] if isinstance(v, tuple) else 0.0)) > 90.0
+        ]
+        for ek in expired_retries:
+            SEND_FAIL_RETRY.pop(ek, None)
+    if GEN_FAIL_RETRY:
+        expired_gen = [
+            k for k, v in GEN_FAIL_RETRY.items()
+            if (now_ts - (v[2] if isinstance(v, tuple) and len(v) >= 3 else 0.0)) > 180.0
+        ]
+        for ek in expired_gen:
+            GEN_FAIL_RETRY.pop(ek, None)
+    has_due_gen_retry = any(
+        (now_ts >= v[1]) for v in GEN_FAIL_RETRY.values() if isinstance(v, tuple) and len(v) >= 2
+    )
     
-    # 若画面未发生任何像素改变、无红点且距离上次扫描 < 1.0 秒：直接 20ms 极速放行！
-    if curr_chat_hash == LAST_CHAT_HASH and curr_sidebar_hash == LAST_SIDEBAR_HASH and not has_red_pixels and (now_ts - LAST_FULL_SCAN_TIME) < 1.0:
+    layout_key = (
+        W, H,
+        layout["sidebar_w"], layout["chat_start_x"],
+        layout["header_h"], layout["input_h"],
+    )
+    layout_changed = (layout_key != LAST_LAYOUT_KEY)
+    header_changed = layout_changed or (curr_header_hash != LAST_HEADER_HASH) or (LAST_HEADER_OCR is None)
+    sidebar_changed = layout_changed or (curr_sidebar_hash != LAST_SIDEBAR_HASH) or (LAST_SIDEBAR_OCR is None)
+    chat_changed = layout_changed or (curr_chat_hash != LAST_CHAT_HASH) or (LAST_CHAT_OCR is None)
+    
+    # 若三轨画面均无像素变动、无红点、无待重试任务且距离上次扫描 < 1.0 秒：直接 20ms 极速放行！
+    if (not header_changed) and (not sidebar_changed) and (not chat_changed) and not has_red_pixels and not SEND_FAIL_RETRY and not has_due_gen_retry and (now_ts - LAST_FULL_SCAN_TIME) < 1.0:
         return
         
-    LAST_CHAT_HASH = curr_chat_hash
+    LAST_LAYOUT_KEY = layout_key
+    LAST_HEADER_HASH = curr_header_hash
     LAST_SIDEBAR_HASH = curr_sidebar_hash
+    LAST_CHAT_HASH = curr_chat_hash
     LAST_FULL_SCAN_TIME = now_ts
     
-    # 动态下采样加速 OCR (等比下采样至 1000 宽，耗时从 5.5s 降至 0.8s)
-    target_w = 1000
-    downscale_ratio = 1000.0 / W if W > 1100 else 1.0
-    if downscale_ratio < 1.0:
-        target_h = int(H * downscale_ratio)
-        img_for_ocr = img_wechat.resize((target_w, target_h), Image.Resampling.BILINEAR)
-        res_raw, _ = ocr_engine(img_for_ocr)
-        res = []
-        for b, txt, sc in (res_raw or []):
-            mapped_box = [[pt[0] / downscale_ratio, pt[1] / downscale_ratio] for pt in b]
-            res.append((mapped_box, txt, sc))
-    else:
-        res, _ = ocr_engine(img_wechat)
+    # 按需分轨局部 ROI 精准裁剪 OCR（未变动区域 0ms 直接复用缓存，非白名单静态红点不再空转整窗 OCR）
+    if header_changed:
+        LAST_HEADER_OCR = ocr_crop_roi(img_wechat, rois["header"], max_w=1400)
+    if sidebar_changed:
+        LAST_SIDEBAR_OCR = ocr_crop_roi(img_wechat, rois["sidebar"], max_w=800)
+    if chat_changed:
+        LAST_CHAT_OCR = ocr_crop_roi(img_wechat, rois["chat"], max_w=1280)
         
-    if not res:
+    res_header = LAST_HEADER_OCR or []
+    res_sidebar = LAST_SIDEBAR_OCR or []
+    res_chat = LAST_CHAT_OCR or []
+    if not (res_header or res_sidebar or res_chat):
         return
         
     whitelist_mode = cfg.get("whitelist_mode", True)
@@ -1106,7 +1902,7 @@ def scan_and_reply_wechat(hwnd):
     # 轨 1: 左侧会话全局看板 (提取高浓度绿色激活项 & 红点列表)
     # -------------------------------------------------------------------------
     session_items = []
-    for b, txt, sc in res:
+    for b, txt, sc in res_sidebar:
         cx = (b[0][0] + b[1][0]) / 2.0
         cy = (b[0][1] + b[2][1]) / 2.0
         if sidebar_w <= cx <= chat_start_x and (layout["header_h"] + 5) <= cy <= (layout["total_h_px"] - 20):
@@ -1141,45 +1937,57 @@ def scan_and_reply_wechat(hwnd):
             # 提取纯净的好友昵称（剥离行首红点计数与尾部消息预览）
             clean_name = re.sub(r'^\d{1,2}(?=[^\d])', '', text_clean).strip()
             target = re.split(r'\s+', clean_name, maxsplit=1)[0].strip()
-        if matched and has_red_badge_by_text_anchor(arr_wechat, b, layout):
+        if matched and has_red_badge_by_text_anchor(arr_wechat, b, layout, scale=scale):
             red_badge_candidates.append((cy, target))
                 
     # -------------------------------------------------------------------------
     # 轨 2: 右侧微观聊天区 (提取顶栏标题 & 消息气泡)
     # -------------------------------------------------------------------------
-    active_right_title = extract_active_chat_title(res, layout)
+    active_right_title = extract_active_chat_title(res_header, layout)
     
     # -------------------------------------------------------------------------
     # 🌟 会话目标识别与门禁 (Whitelist Gating / Non-Whitelist Firewall)
     # -------------------------------------------------------------------------
     current_active_target = None
-    
-    if whitelist_mode:
-        # 白名单模式：必须精准命中白名单中的指定好友
-        if active_right_title:
-            matched_right, right_target = is_name_matched_strict(active_right_title, whitelist)
-            if matched_right:
-                current_active_target = right_target
-                
-        if not current_active_target and active_green_text:
-            matched_left, left_target = is_name_matched_strict(active_green_text, whitelist)
-            if matched_left:
-                current_active_target = left_target
-    else:
-        # 非白名单模式：允许回复普通单人好友，强制过滤黑名单、服务号与群聊
-        if active_right_title and is_valid_non_whitelist_target(active_right_title):
-            current_active_target = active_right_title.strip()
-        elif active_green_text and is_valid_non_whitelist_target(active_green_text):
-            clean_green = re.sub(r'^\d{1,2}(?=[^\d])', '', active_green_text).strip()
-            current_active_target = re.split(r'\s+', clean_green, maxsplit=1)[0].strip()
+
+    # 群聊/黑名单右栏硬熔断：PC 微信仅右栏顶栏带 "(人数)" 标识，右栏一旦判定为群聊或黑名单，
+    # 严禁再回落查左栏 active_green_text（防止被无 "(人数)" 的左栏击穿防火墙）
+    right_hard_blocked = False
+    if active_right_title:
+        if is_group_chat_name(active_right_title):
+            right_hard_blocked = True
+        elif not whitelist_mode and not is_valid_non_whitelist_target(active_right_title):
+            right_hard_blocked = True
+        elif blacklist and is_name_matched_strict(active_right_title, blacklist)[0]:
+            right_hard_blocked = True
+
+    if not right_hard_blocked:
+        if whitelist_mode:
+            # 白名单模式：右栏顶栏采用严格全等匹配防复合名/短名串发，仅右栏无标题时才回落左栏绿条
+            if active_right_title:
+                matched_right, right_target = is_name_matched_strict(active_right_title, whitelist, is_header=True)
+                if matched_right:
+                    current_active_target = right_target
+                    
+            if not current_active_target and not active_right_title and active_green_text:
+                matched_left, left_target = is_name_matched_strict(active_green_text, whitelist, is_header=False)
+                if matched_left:
+                    current_active_target = left_target
+        else:
+            # 非白名单模式：允许回复普通单人好友，强制过滤黑名单、服务号与群聊
+            if active_right_title and is_valid_non_whitelist_target(active_right_title):
+                current_active_target = active_right_title.strip()
+            elif active_green_text and is_valid_non_whitelist_target(active_green_text):
+                clean_green = re.sub(r'^\d{1,2}(?=[^\d])', '', active_green_text).strip()
+                current_active_target = re.split(r'\s+', clean_green, maxsplit=1)[0].strip()
     
     if current_active_target:
         enable_image_vision = bool(cfg.get("enable_image_vision", True))
         enable_voice_to_text = bool(cfg.get("enable_voice_to_text", False))
 
         chat_bubbles = parse_chat_bubbles_chromatic(
-            res, img_wechat, layout, ignored_keywords,
-            skip_voice_duration=enable_voice_to_text
+            res_chat, img_wechat, layout, ignored_keywords,
+            skip_voice_duration=True
         )
 
         # 🎙️ 步骤 A: 语音自动转文字（仅当开启且存在未转写的左侧语音气泡时安全触发）
@@ -1191,16 +1999,15 @@ def scan_and_reply_wechat(hwnd):
                 for ek in expired_keys:
                     VOICE_CONVERTED_CACHE.pop(ek, None)
 
-                pending_voices = mv_engine.detect_pending_voice_bubbles(res, img_wechat, layout, chat_bubbles)
+                pending_voices = mv_engine.detect_pending_voice_bubbles(res_chat, img_wechat, layout, chat_bubbles, scale=scale)
                 for vc in pending_voices:
                     v_key = (current_active_target, int(vc["cy"] // 25), vc["duration"])
                     if v_key in VOICE_CONVERTED_CACHE:
                         continue
                     VOICE_CONVERTED_CACHE[v_key] = now_v
-                    ok_v = mv_engine.trigger_voice_to_text_safe(hwnd, vc, ocr_engine, grab_wechat_window, log)
+                    ok_v = mv_engine.trigger_voice_to_text_safe(hwnd, vc, ocr_engine, grab_wechat_window, log, scale=scale)
                     if ok_v:
-                        LAST_CHAT_HASH = None
-                        LAST_FULL_SCAN_TIME = 0
+                        reset_scan_caches(chat_only=True)
                         return
             except Exception as e:
                 log(f"⚠️ [语音识别异常，已跳过] {e}")
@@ -1209,7 +2016,7 @@ def scan_and_reply_wechat(hwnd):
         pending_images = []
         if mv_engine is not None and enable_image_vision:
             try:
-                pending_images = mv_engine.detect_pending_image_bubbles(img_wechat, layout, res, chat_bubbles)
+                pending_images = mv_engine.detect_pending_image_bubbles(img_wechat, layout, res_chat, chat_bubbles)
                 if pending_images and pending_bubbles:
                     # 屏蔽落入图片/截图内部的零碎 OCR 文字，交给视觉模型整体看图
                     pending_bubbles = mv_engine.filter_text_bubbles_overlapping_images(pending_bubbles, pending_images)
@@ -1235,43 +2042,70 @@ def scan_and_reply_wechat(hwnd):
 
             current_sig = _make_sig(pending_bubbles, combined_text, pending_images, len(chat_bubbles))
             if LAST_PROCESSED_SIGNATURE.get(current_active_target) != current_sig:
-                
+                gen_entry = GEN_FAIL_RETRY.get(current_sig)
+                if isinstance(gen_entry, tuple) and len(gen_entry) >= 2 and time.time() < gen_entry[1]:
+                    return
+
                 # 🌟 极速动态像素沉降判定 (Dynamic Pixel Settling):
                 # 短暂等待 0.35 秒 (人类打字发句最小停顿)，若右侧气泡像素无变动，立即判定发送完毕直接交由 AI！
-                # 若检测到右侧像素哈希发生改变（连发新气泡或图文连发），等待 0.15 秒沉降后增量聚合！
+                # 若检测到右侧像素哈希发生改变（连发新气泡、主人手动回复或用户切窗），重新校验并增量聚合！
                 time.sleep(0.35)
                 img_latest, _, _ = grab_wechat_window(hwnd)
                 if img_latest:
-                    latest_patch = np.array(img_latest)[crop_y1:crop_y2, crop_x1:crop_x2]
+                    latest_arr = np.array(img_latest)
+                    if latest_arr.shape[:2] != (H, W):
+                        # 沉降期间窗口尺寸变动，本轮安全跳过由下轮按新尺寸重扫
+                        reset_scan_caches(chat_only=False)
+                        return
+                    latest_patch = latest_arr[crop_y1:crop_y2, crop_x1:crop_x2]
                     new_chat_hash = hashlib.md5(latest_patch.tobytes()).hexdigest()
                     if new_chat_hash != curr_chat_hash:
                         time.sleep(0.15) # 等待微信 Qt5 文字渲染排版彻底完成
                         img_settled, _, _ = grab_wechat_window(hwnd)
                         if img_settled:
-                            img_chat_crop_lat = img_settled.crop((crop_x1, crop_y1, crop_x2, crop_y2))
-                            res_lat_raw, _ = ocr_engine(img_chat_crop_lat)
-                            res_lat = []
-                            for b, txt, sc in (res_lat_raw or []):
-                                res_lat.append(([[pt[0] + crop_x1, pt[1] + crop_y1] for pt in b], txt, sc))
+                            st_W, st_H = img_settled.size
+                            layout_lat = compute_wechat_layout(st_W, st_H, img_settled)
+                            rois_lat = get_wechat_roi_boxes(layout_lat)
+                            # 沉降后复核顶栏标题，防止沉降期间切窗串话
+                            res_hdr_lat = ocr_crop_roi(img_settled, rois_lat["header"], max_w=1400)
+                            settled_title = extract_active_chat_title(res_hdr_lat, layout_lat)
+                            if settled_title:
+                                if is_group_chat_name(settled_title) or not is_name_matched_strict(settled_title, [current_active_target], is_header=True)[0]:
+                                    log(f"🛑 [沉降期切窗熔断] 检测到窗口已切换至【{settled_title}】，取消原【{current_active_target}】回复。")
+                                    reset_scan_caches(chat_only=False)
+                                    return
+
+                            res_lat = ocr_crop_roi(img_settled, rois_lat["chat"], max_w=None)
                             chat_bubbles_lat = parse_chat_bubbles_chromatic(
-                                res_lat, img_settled, layout, ignored_keywords,
-                                skip_voice_duration=enable_voice_to_text
+                                res_lat, img_settled, layout_lat, ignored_keywords,
+                                skip_voice_duration=True
                             )
                             pending_lat, combined_lat = extract_pending_incoming_messages(chat_bubbles_lat) if chat_bubbles_lat else ([], "")
                             imgs_lat = []
                             if mv_engine is not None and enable_image_vision:
                                 try:
-                                    imgs_lat = mv_engine.detect_pending_image_bubbles(img_settled, layout, res_lat, chat_bubbles_lat)
+                                    imgs_lat = mv_engine.detect_pending_image_bubbles(img_settled, layout_lat, res_lat, chat_bubbles_lat)
                                     if imgs_lat and pending_lat:
                                         pending_lat = mv_engine.filter_text_bubbles_overlapping_images(pending_lat, imgs_lat)
                                         combined_lat = "，".join(b["text"].strip() for b in pending_lat if b["text"].strip())
                                 except Exception:
                                     imgs_lat = []
-                            if (pending_lat and combined_lat) or imgs_lat:
-                                pending_bubbles = pending_lat
-                                combined_text = combined_lat
-                                pending_images = imgs_lat
-                                current_sig = _make_sig(pending_bubbles, combined_text, pending_images, len(chat_bubbles_lat))
+                            if not ((pending_lat and combined_lat) or imgs_lat):
+                                # 沉降期间主人已手动回复或对方撤回，立即终止绝不强发 AI 回复
+                                log(f"✋ [沉降期跳过] 检测到【{current_active_target}】当前已无待回复消息（可能已手动回复），取消自动发送。")
+                                reset_scan_caches(chat_only=True)
+                                return
+                            if combined_lat and mv_engine is not None and any(h in combined_lat for h in mv_engine.VOICE_FAIL_HINTS):
+                                combined_lat = "（好友发来一段语音但系统无法识别语音内容，请用主人自然口语礼貌告诉对方刚那条语音没听清、让打字说一下）"
+                            pending_bubbles = pending_lat
+                            combined_text = combined_lat
+                            pending_images = imgs_lat
+                            current_sig = _make_sig(pending_bubbles, combined_text, pending_images, len(chat_bubbles_lat))
+                            if LAST_PROCESSED_SIGNATURE.get(current_active_target) == current_sig:
+                                return
+                            gen_entry_lat = GEN_FAIL_RETRY.get(current_sig)
+                            if isinstance(gen_entry_lat, tuple) and len(gen_entry_lat) >= 2 and time.time() < gen_entry_lat[1]:
+                                return
                         
                 if pending_images and combined_text:
                     log(f"\n📩 [当前会话锁定·图文聚合] 收到好友【{current_active_target}】消息({len(pending_bubbles)}条文字 + {len(pending_images)}张图片): \"{combined_text}\"")
@@ -1281,6 +2115,7 @@ def scan_and_reply_wechat(hwnd):
                     log(f"\n📩 [当前会话锁定·连发聚合] 收到当前好友【{current_active_target}】新消息({len(pending_bubbles)}条): \"{combined_text}\"")
                 ai_reply = generate_ai_reply(current_active_target, combined_text, images=pending_images)
                 if ai_reply:
+                    GEN_FAIL_RETRY.pop(current_sig, None)
                     prefix = cfg.get("reply_prefix", "") if cfg.get("include_prefix", False) else ""
                     final_reply = f"{prefix}{ai_reply}"
                     
@@ -1292,27 +2127,40 @@ def scan_and_reply_wechat(hwnd):
                     # 执行发送
                     success = send_reply_instant(hwnd, rect, layout, current_active_target, final_reply)
                     if success:
-                        LAST_PROCESSED_SIGNATURE[current_active_target] = current_sig
+                        record_conversation_turn(current_active_target, combined_text, pending_images, ai_reply)
+                        _lru_set(LAST_PROCESSED_SIGNATURE, current_active_target, current_sig)
                         SEND_FAIL_RETRY.pop(current_sig, None)
                     else:
-                        fail_count = SEND_FAIL_RETRY.get(current_sig, 0) + 1
-                        SEND_FAIL_RETRY[current_sig] = fail_count
+                        prev_entry = SEND_FAIL_RETRY.get(current_sig)
+                        prev_cnt = prev_entry[0] if isinstance(prev_entry, tuple) else int(prev_entry or 0)
+                        fail_count = prev_cnt + 1
+                        SEND_FAIL_RETRY[current_sig] = (fail_count, time.time())
                         if fail_count >= 2:
                             # 连续 2 次发送脱靶（如微信窗口遮挡或最小化），锁定签名放弃以防重试风暴无限消耗 API 额度
-                            LAST_PROCESSED_SIGNATURE[current_active_target] = current_sig
+                            _lru_set(LAST_PROCESSED_SIGNATURE, current_active_target, current_sig)
                             SEND_FAIL_RETRY.pop(current_sig, None)
                             log(f"🚫 [重试超限熔断] 好友【{current_active_target}】消息连续 2 次发送脱靶，已放弃该条回复以防死循环。")
                         else:
                             log(f"⚠️ [发送脱靶记录] 好友【{current_active_target}】第 {fail_count} 次发送未成，将在下个心跳周期进行 1 次补偿重试。")
                 else:
-                    # 生成回复为空（如未填 Key 或 API 异常），记录告警并登记签名防空转
-                    log(f"⚠️ [AI生成跳过] 好友【{current_active_target}】消息未获得有效AI回复 (API超时/网络抖动或未配Key)，登记签名防空转。")
-                    LAST_PROCESSED_SIGNATURE[current_active_target] = current_sig
+                    now_fail = time.time()
+                    if _LAST_GEN_ERROR_KIND == "no_key":
+                        # 未配置 API Key 时不永久锁死签名，冷却 10 秒等待用户热补填 Key 后自动恢复
+                        GEN_FAIL_RETRY[current_sig] = (0, now_fail + 10.0, now_fail)
+                    else:
+                        prev_g = GEN_FAIL_RETRY.get(current_sig)
+                        prev_cnt = prev_g[0] if isinstance(prev_g, tuple) else 0
+                        fail_cnt = prev_cnt + 1
+                        if fail_cnt >= 3:
+                            _lru_set(LAST_PROCESSED_SIGNATURE, current_active_target, current_sig)
+                            GEN_FAIL_RETRY.pop(current_sig, None)
+                            log(f"🚫 [AI生成超限熔断] 好友【{current_active_target}】消息连续 3 次请求模型失败，已登记签名防空转。")
+                        else:
+                            backoff = 5.0 if fail_cnt == 1 else 15.0
+                            GEN_FAIL_RETRY[current_sig] = (fail_cnt, now_fail + backoff, now_fail)
+                            log(f"⚠️ [AI生成重试排队] 好友【{current_active_target}】第 {fail_cnt}/3 次获取回复失败，将在 {int(backoff)} 秒后自动重试。")
 
                 # 本次已处理新消息，返回结束本轮调度
-                return
-            elif current_sig in SEND_FAIL_RETRY:
-                # 处于重试等待中，坚守当前窗口
                 return
 
     # -------------------------------------------------------------------------
@@ -1324,7 +2172,7 @@ def scan_and_reply_wechat(hwnd):
         for cand_y, cand_target in red_badge_candidates:
             if current_active_target and cand_target == current_active_target:
                 continue
-            if active_right_title and is_name_matched_strict(active_right_title, [cand_target])[0]:
+            if active_right_title and is_name_matched_strict(active_right_title, [cand_target], is_header=True)[0]:
                 continue
             # 防空转冷却：若 3 秒内刚点击过该联系人且未产生新回复，跳过防死循环
             if cand_target in LAST_CLICKED_CANDIDATE_TIME and (now_ts - LAST_CLICKED_CANDIDATE_TIME[cand_target]) < 3.0:
@@ -1333,7 +2181,7 @@ def scan_and_reply_wechat(hwnd):
             
         if valid_candidates:
             cand_y, cand_target = valid_candidates[0]
-            LAST_CLICKED_CANDIDATE_TIME[cand_target] = now_ts
+            _lru_set(LAST_CLICKED_CANDIDATE_TIME, cand_target, now_ts)
             log(f"\n🔔 [当前已回完·极速切入] 发现白名单好友【{cand_target}】未读红点，正在锁定切入...")
             # 纯后台消息点击切换会话，不激活微信、不抢键盘焦点（离屏可用，与发送前纠偏同款点击）
             
@@ -1342,10 +2190,8 @@ def scan_and_reply_wechat(hwnd):
             post_click_client_point(hwnd, click_x, int(cand_y))
             time.sleep(0.35) # 充分等待 Qt5 引擎将右侧所有新消息气泡 100% 渲染绘制完成
             
-            # 强制重置像素哨兵哈希，确保切入后下个周期 100% 触发全量 OCR 读取
-            LAST_CHAT_HASH = None
-            LAST_SIDEBAR_HASH = None
-            LAST_FULL_SCAN_TIME = 0
+            # 强制重置三轨像素哨兵与 ROI OCR 缓存，确保切入后下个周期 100% 触发新鲜识别
+            reset_scan_caches(chat_only=False)
             
             # 消除函数递归，直接返回交由外层主循环自然调度，彻底杜绝调用栈累积与内存堆叠
             return
@@ -1353,7 +2199,28 @@ def scan_and_reply_wechat(hwnd):
 # =============================================================================
 # 8. DAEMON MAIN LOOP
 # =============================================================================
+_BOT_MUTEX_HANDLE = None
+
+def _acquire_single_instance_mutex():
+    """基于工作目录哈希创建 Windows Named Mutex，防止同目录双开 Bot 进程互抢焦点与双发"""
+    global _BOT_MUTEX_HANDLE
+    try:
+        dir_hash = hashlib.md5(os.path.normcase(os.path.abspath(BASE_DIR)).encode("utf-8")).hexdigest()[:12]
+        mutex_name = f"Local\\WeChatAIBotDev_{dir_hash}"
+        handle = kernel32.CreateMutexW(None, False, mutex_name)
+        if handle and ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(handle)
+            return False
+        _BOT_MUTEX_HANDLE = handle
+        return True
+    except Exception:
+        return True
+
 def main_loop():
+    global _WECHAT_ICONIC_PAUSED
+    if not _acquire_single_instance_mutex():
+        log("⚠️ [单实例保护] 检测到当前目录已有一个微信 AI 自动回复守护进程在运行，本次重复启动已自动退出。")
+        return
     try:
         with open(PID_FILE, "w", encoding="utf-8") as f:
             f.write(str(os.getpid()))
@@ -1372,6 +2239,10 @@ def main_loop():
             hwnd, ver = get_wechat_hwnd()
             if hwnd:
                 scan_and_reply_wechat(hwnd)
+            else:
+                # 微信窗口被关闭/重开：重置暂停标记，避免下次恢复时状态错乱
+                if _WECHAT_ICONIC_PAUSED:
+                    _WECHAT_ICONIC_PAUSED = False
             cfg = load_config()
             interval = cfg_float(cfg, "check_interval_seconds", 0.8)
             time.sleep(interval)
