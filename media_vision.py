@@ -96,45 +96,6 @@ def encode_pil_to_data_url(pil_img, max_side=768, quality=85):
     return f"data:image/jpeg;base64,{b64}", img_hash
 
 
-def encode_image_file_to_data_url(file_path, max_side=768, quality=85):
-    """读取本地图片文件转为 OpenAI Vision 可用的 data_url（供测试沙盒使用）"""
-    if not os.path.exists(file_path):
-        raise FileNotFoundError(f"找不到图片文件: {file_path}")
-    with Image.open(file_path) as im:
-        return encode_pil_to_data_url(im, max_side=max_side, quality=quality)
-
-
-def build_multimodal_user_content(text_msg, images):
-    """
-    构造标准 OpenAI Chat Completions user content：
-    - 无图片时返回纯文本字符串（100% 兼容所有文本模型）
-    - 有图片时返回 [{"type": "text", ...}, {"type": "image_url", ...}] 多模态数组
-    """
-    clean_text = (text_msg or "").strip()
-    valid_imgs = [im for im in (images or []) if isinstance(im, dict) and im.get("data_url")]
-    if not valid_imgs:
-        return clean_text
-
-    if clean_text:
-        prompt_text = (
-            f"{clean_text}\n"
-            f"（以上是好友同时发来的文字，下方附带好友发来的 {len(valid_imgs)} 张图片/表情包，请结合画面内容用自然日常口语一并回复）"
-        )
-    else:
-        prompt_text = (
-            f"（好友刚给你发来了 {len(valid_imgs)} 张图片/表情包，未附带文字。"
-            f"请仔细看图，结合画面里的场景、人物、文字或表情包情绪，以主人本人的日常口语自然回复一句）"
-        )
-
-    parts = [{"type": "text", "text": prompt_text}]
-    for im in valid_imgs:
-        parts.append({
-            "type": "image_url",
-            "image_url": {"url": im["data_url"]}
-        })
-    return parts
-
-
 # =============================================================================
 # 2. 聊天区图片气泡视觉定位引擎 (纯 NumPy，无 OpenCV 依赖，自适应浅/深色主题)
 # =============================================================================
@@ -355,7 +316,7 @@ def detect_pending_image_bubbles(img_wechat, layout, ocr_res, chat_bubbles, max_
 
 
 def filter_text_bubbles_overlapping_images(pending_text_bubbles, image_bubbles):
-    """过滤掉其实来自图片/截图内部的碎字 OCR 气泡，避免 AI 重复误读截图里的零碎文字"""
+    """过滤掉其实来自图片/截图内部的碎字 OCR 气泡，避免把截图里的零碎文字误当聊天内容转发"""
     if not pending_text_bubbles or not image_bubbles:
         return pending_text_bubbles
     kept = []
@@ -627,7 +588,10 @@ def trigger_voice_to_text_safe(hwnd, voice_bubble, ocr_engine, grab_fn, log_fn=N
         m_img = _grab_small_window(m_hwnd, mw, mh, m_rect)
         if m_img is None:
             continue
-        res_m, _ = ocr_engine(m_img)
+        try:
+            res_m, _ = ocr_engine(m_img, use_cls=False)
+        except TypeError:
+            res_m, _ = ocr_engine(m_img)
         for b, txt, sc in (res_m or []):
             t = str(txt or "").strip()
             if "转文字" in t:
@@ -670,17 +634,20 @@ def trigger_voice_to_text_safe(hwnd, voice_bubble, ocr_engine, grab_fn, log_fn=N
             if patch_arr.size == 0:
                 continue
             if hashlib.md5(patch_arr.tobytes()).hexdigest() != before_hash:
-                # 局部 OCR 校验是否仍停留在“转换中...”，避免过早放行把“转换中...”交给 AI 回复
+                # 局部 OCR 校验是否仍停留在“转换中...”，避免过早放行把“转换中...”交给后续 OCR
                 try:
                     crop_im = img_now.crop((x1, y1, x2, y2))
-                    ocr_chk, _ = ocr_engine(crop_im)
+                    try:
+                        ocr_chk, _ = ocr_engine(crop_im, use_cls=False)
+                    except TypeError:
+                        ocr_chk, _ = ocr_engine(crop_im)
                     chk_text = "".join(str(t or "").strip() for _, t, _ in (ocr_chk or []))
                 except Exception:
                     chk_text = ""
                 if not chk_text or ("转换中" in chk_text or "正在转换" in chk_text):
                     continue
                 time.sleep(0.20)  # 等待文字完全渲染沉降
-                _log("✅ [语音转文字完成] 检测到转写文本已渲染，准备交由 OCR 与 AI 处理。")
+                _log("✅ [语音转文字完成] 检测到转写文本已渲染，准备交由 OCR 处理。")
                 return True
     _log("⚠️ [语音转文字超时] 4 秒内未检测到最终转写结果，本轮跳过防误回「转换中」。")
     return False

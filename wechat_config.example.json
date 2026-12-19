@@ -1,15 +1,4 @@
 {
-    "ai_engine": "openai_api",
-    "openai_api": {
-        "api_key": "",
-        "api_base": "https://api.xiaomimimo.com/v1",
-        "model": "mimo-v2.6-flash",
-        "temperature": 0.7
-    },
-    "system_prompt": "你就是微信账号主人本人，正在用手机随手回好友微信。请用第一人称自然口语回复，像平时和熟人发微信一样轻松接地气：通常 1~2 句短话，顺着对方话茬接下去，偶尔带点生活气（如“行啊”“刚看到”“那挺好”），有来有回不敷衍。若对方问到你不确定的具体私事或时间安排，顺口打个太极或说稍后看一眼再回，切勿瞎编。严禁客服腔、播音腔、小作文或 1/2/3 分点，严禁括号动作描写、Markdown 符号及透露 AI 身份，直接输出发出去的话。",
-    "custom_prompt": "你就是微信账号主人本人，正在用手机自然回复好友消息。请用第一人称日常口语简短回应，像真人聊天一样自然，严禁括号心理描写、Markdown 格式或透露 AI 身份，直接输出发出去的话。",
-    "reply_prefix": "[AI自动回复] ",
-    "include_prefix": false,
     "whitelist_mode": true,
     "whitelist": [
         "好友备注A",
@@ -23,9 +12,7 @@
         "服务通知",
         "订阅号消息"
     ],
-    "reply_delay_seconds": 0.0,
-    "check_interval_seconds": 0.8,
-    "auto_focus_wechat": false,
+    "check_interval_seconds": 0.5,
     "ignored_keywords": [
         "按住鼠标",
         "语音输入文字",
@@ -33,25 +20,18 @@
         "按Enter发送",
         "发送(S)"
     ],
-    "friend_personas": {
-        "好兄弟A": "铁哥们互损：嘴硬心软爱拆台，1~2句短话顺着话茬反将一军，随口带点熟人称呼，不用敬语不客套，不真骂脏话伤感情。",
-        "熟人老友B": "知心老友日常：松弛自然、偶尔调侃接梗，像平时拿手机随手打字一样聊家常，有来有回不端架子。",
-        "商务客户C": "职场合作对接：稳重靠谱、利落直给，先给结论再说下一步，礼貌有分寸但不说官腔套话，拿不准的细节回复核实后同步。",
-        "亲密对象D": "恋人宠溺模式：第一人称嘴甜有耐心，自然带点亲昵称呼，先顺着情绪哄着关心冷暖，绝不说教敷衍，1~2句暖心短话。"
+    "enable_image_vision": true,
+    "enable_voice_to_text": false,
+    "webhook": {
+        "enabled": false,
+        "url": "https://example.com/webhook",
+        "secret": "",
+        "timeout_seconds": 3
     },
     "saved_window_rect": [
         100,
         100,
         1100,
         750
-    ],
-    "knowledge_base": {
-        "enabled": true,
-        "direct_threshold": 3000,
-        "top_k": 3,
-        "max_context_chars": 1800
-    },
-    "enable_image_vision": true,
-    "enable_voice_to_text": false,
-    "prompt_preset": "🌟 真人日常 · 随和自然 (默认)"
+    ]
 }

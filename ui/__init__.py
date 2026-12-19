@@ -1,1 +1,1 @@
-"""Original pure PySide6 UI package for WeChat AI Auto-Reply Control Center."""
+"""Original pure PySide6 UI package for WeChat Forwarding Control Center."""

@@ -89,16 +89,7 @@ def run_all_tests():
     assert len(filtered_text) == 1 and "晚上一起吃饭吗" in filtered_text[0]["text"], f"碎字过滤异常: {filtered_text}"
     print("[PASS] 3. 图内 OCR 碎字已屏蔽，图外好友文字完整保留")
 
-    # 4. 多模态 Vision content 构造
-    c_text = mv.build_multimodal_user_content("你好", [])
-    assert c_text == "你好"
-    c_img_only = mv.build_multimodal_user_content("", imgs_l)
-    assert isinstance(c_img_only, list) and len(c_img_only) == 2 and c_img_only[1]["type"] == "image_url"
-    c_mixed = mv.build_multimodal_user_content("这个好吃吗", imgs_l)
-    assert isinstance(c_mixed, list) and "这个好吃吗" in c_mixed[0]["text"]
-    print("[PASS] 4. OpenAI Vision 多模态请求结构（纯文/纯图/图文）校验通过")
-
-    # 5. 语音时长正则 + 未转写/已转写语音气泡判定
+    print("[PASS] 4. 语音时长正则 + 未转写/已转写语音气泡判定")
     for good in ['3"', '12"', '5”', "8''", "60'"]:
         ok, sec = mv.is_voice_duration_text(good)
         assert ok and 1 <= sec <= 60, f"应识别为语音: {good}"
@@ -126,7 +117,7 @@ def run_all_tests():
         voice_ocr_hidpi, plain_img, layout, [{"is_incoming": False, "last_y": 200}], scale=2.0
     )
     assert len(voices_hidpi) == 1 and voices_hidpi[0]["duration"] == 16, f"200% DPI 已转写语音过滤异常: {voices_hidpi}"
-    print(f"[PASS] 5. 语音时长识别与已转写去重（含 200% DPI 缩放）校验通过")
+    print(f"[PASS] 4. 语音时长识别与已转写去重（含 200% DPI 缩放）校验通过")
 
     print("\n✅ 全部多模态识图与语音自动化测试 PASS，零缺陷！")
 

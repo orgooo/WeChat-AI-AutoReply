@@ -11,12 +11,16 @@
 """
 import ast
 import hashlib
+import hmac
 import io
+import json
 import os
 import re
 import sys
+import threading
 import time
 from collections import OrderedDict
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -102,6 +106,7 @@ def run_all_tests():
     ns = extract_bot_symbols({
         "_STATE_CACHE_MAX",
         "LAST_PROCESSED_SIGNATURE",
+        "LAST_FORWARDED_SIGNATURE",
         "API_CONVERSATION_HISTORY",
         "LAST_CLICKED_CANDIDATE_TIME",
         "SEND_FAIL_RETRY",
@@ -132,7 +137,43 @@ def run_all_tests():
         "compute_wechat_layout",
         "get_wechat_roi_boxes",
         "ocr_crop_roi",
+        "_ocr_engine_call",
+        "ocr_header",
+        "ocr_sidebar",
+        "_preprocess_sidebar_highlight",
+        "detect_bubble_bands",
+        "_band_emoji_mask",
+        "_emoji_seed_mask",
+        "_emoji_cluster_boxes",
+        "_ocr_emoji_bubble_text",
+        "_band_ink_count",
+        "supplement_bubble_ocr",
+        "reocr_box",
+        "_normalize_ocr_text",
+        "_smart_join_lines",
+        "_join_positioned_text",
+        "_reocr_line",
+        "_needs_ocr_line_refine",
+        "_CJK_CHAR_RE",
+        "_ASCII_ALNUM_RE",
+        "_ASCII_LETTER_RE",
+        "_REPEAT_ALNUM_RE",
+        "_OCR_MIN_CONFIDENCE",
+        "_OCR_SHORT_TEXT_LEN",
+        "_OCR_REOCR_SCALE",
+        "_OCR_LINE_REFINE_SCALE",
+        "_OCR_LINE_REFINE_MAX_W",
+        "_OCR_LINE_REFINE_MIN_CONF",
+        "_HEADER_OCR_SCALE",
+        "_HEADER_MAX_W",
+        "_SIDEBAR_OCR_SCALE",
+        "_SIDEBAR_MAX_W",
+        "_EMOJI_MIN_PIXELS",
+        "_EMOJI_CHROMA_MIN",
+        "_EMOJI_LUM_MAX",
+        "_EMOJI_MAX_SPAN",
         "normalize_for_match",
+        "_header_ocr_tolerant_match",
         "_has_group_member_count",
         "is_group_chat_name",
         "is_name_matched_strict",
@@ -140,12 +181,15 @@ def run_all_tests():
         "extract_active_chat_title",
         "parse_chat_bubbles_chromatic",
         "extract_pending_incoming_messages",
+        "forward_message_to_webhook",
+        "verify_chat_area_changed",
         "cfg_float",
         "_CFG_WARNED",
         "record_conversation_turn",
         "scan_and_reply_wechat",
     })
 
+    real_forward_fn = ns["forward_message_to_webhook"]
     compute_wechat_layout = ns["compute_wechat_layout"]
     get_wechat_roi_boxes = ns["get_wechat_roi_boxes"]
     ocr_crop_roi = ns["ocr_crop_roi"]
@@ -228,13 +272,19 @@ def run_all_tests():
 
     def mock_ocr_engine(pil_roi):
         ocr_calls.append(pil_roi.size)
+        rw, rh = pil_roi.size
+        # 顶栏（2x 放大后的宽横条）返回多白名单之一，使三轨缓存测试不触发单好友/非目标跳过优化
+        if rw > rh * 3:
+            return ([([[20, 20], [120, 20], [120, 45], [20, 45]], "李四", 0.95)], None)
         return ([([[20, 20], [120, 20], [120, 45], [20, 45]], "非白名单群(18)", 0.95)], None)
 
     ns["ensure_default_desktop"] = lambda: None
-    ns["load_config"] = lambda: {"whitelist_mode": True, "whitelist": ["张三"], "blacklist": [], "ignored_keywords": []}
+    ns["load_config"] = lambda: {"whitelist_mode": True, "whitelist": ["张三", "李四"], "blacklist": [], "ignored_keywords": []}
     ns["grab_wechat_window"] = lambda hwnd: (frame_holder["img"], None, 1.0)
     ns["ocr_engine"] = mock_ocr_engine
+    ns["ocr_engine_wide"] = mock_ocr_engine
     ns["mv_engine"] = None
+    ns["forward_message_to_webhook"] = lambda cfg, sender, text, image_count=0: True
     ns["reset_scan_caches"](chat_only=False)
 
     # 周期 1：首次扫描，三轨各跑 1 次局部 ROI OCR（共 3 次）
@@ -274,9 +324,11 @@ def run_all_tests():
 
     def mock_ocr_active(pil_roi):
         rw, rh = pil_roi.size
-        if rw == hdr_w1 and rh == (rois1["header"][3] - rois1["header"][1]):
+        # 顶栏：2x 放大后的宽横条 ROI（宽高比 > 3）
+        if rw > rh * 3:
             return ([([[40, 20], [110, 20], [110, 48], [40, 48]], "张三", 0.99)], None)
-        if rw == (rois1["sidebar"][2] - rois1["sidebar"][0]):
+        # 侧栏：1.25x 放大后的竖长 ROI（宽 < 高）
+        if rw < rh:
             return ([([[50, 40], [120, 40], [120, 65], [50, 65]], "张三", 0.99)], None)
         # 聊天区包含 1 条语音时长 "12\""（即便关语音转文字也必须过滤）+ 1 条真实文字气泡
         return ([
@@ -284,8 +336,10 @@ def run_all_tests():
             ([[90, 280], [260, 280], [260, 308], [90, 308]], "晚上去吃饭吗", 0.99),
         ], None)
 
+    forwarded = []
     ns["math"] = __import__("math")
     ns["ocr_engine"] = mock_ocr_active
+    ns["ocr_engine_wide"] = mock_ocr_active
     ns["grab_wechat_window"] = lambda hwnd: (img_active, None, 1.0)
     ns["load_config"] = lambda: {
         "whitelist_mode": True,
@@ -295,15 +349,303 @@ def run_all_tests():
         "enable_image_vision": False,
         "enable_voice_to_text": False,
         "reply_delay_seconds": 0.0,
+        "webhook": {"enabled": True, "url": "http://127.0.0.1:9/hook", "secret": "", "timeout_seconds": 1},
     }
-    ns["generate_ai_reply"] = lambda sender, content, images=None: f"收到:{content}"
-    ns["send_reply_instant"] = lambda hwnd, rect, layout, target, reply: (sent_records.append((target, reply)) or True)
+    ns["forward_message_to_webhook"] = lambda cfg, sender, text, image_count=0: (
+        forwarded.append((sender, text, image_count)) or True
+    )
     ns["LAST_PROCESSED_SIGNATURE"].clear()
-    ns["GEN_FAIL_RETRY"].clear()
+    ns["LAST_FORWARDED_SIGNATURE"].clear()
     ns["reset_scan_caches"](chat_only=False)
     ns["scan_and_reply_wechat"](10001)
-    assert sent_records == [("张三", "收到:晚上去吃饭吗")], f"白名单主路径回复或语音时长过滤异常: {sent_records}"
-    print("[PASS] 7. 白名单待回复主路径（沉降尺寸校验 + 语音时长过滤 + 发送闭环）校验通过")
+    assert forwarded == [("张三", "晚上去吃饭吗", 0)], f"白名单纯转发主路径或语音时长过滤异常: {forwarded}"
+    print("[PASS] 7. 白名单待转发主路径（沉降尺寸校验 + 语音时长过滤 + Webhook 转发闭环）校验通过")
+
+    # 8. OCR 文本规范化 + 智能换行拼接 + 整行重识别触发条件
+    normalize_text = ns["_normalize_ocr_text"]
+    smart_join = ns["_smart_join_lines"]
+    needs_refine = ns["_needs_ocr_line_refine"]
+    assert smart_join("用来验证长文本识别会不会", "被截断或分错气泡") == "用来验证长文本识别会不会被截断或分错气泡"
+    assert smart_join("另外还带 English words 和数字", "12345。") == "另外还带 English words 和数字 12345。"
+    assert smart_join("English", "words") == "English words"
+    assert normalize_text("晚上一起吃个饭不?") == "晚上一起吃个饭不？"
+    assert normalize_text("登录网址: bigmodel.cn") == "登录网址：bigmodel.cn"
+    assert normalize_text("另外还带 English words 和数字") == "另外还带 English words 和数字"
+    assert needs_refine("登录微信号：Htti00", 1.0) is True
+    assert needs_refine("这是一条比较长的测试消息", 1.0) is False
+    assert needs_refine("7月28日", 1.0) is False
+    print("[PASS] 8. OCR 文本规范化（全角标点/空格）与智能换行拼接、整行重识别触发校验通过")
+
+    # 9. 单好友（唯一白名单长昵称）快速路径：顶栏 1 字 OCR 容错命中后跳过侧栏 OCR；
+    #    顶栏确认非白名单好友时跳过聊天区 OCR；切回后缓存已失效不会复用旧 OCR
+    calls = []
+    sizes = []
+    state = {"img": img1.copy(), "header": "帅帅帅帅师啊"}
+
+    def single_ocr(pil_roi):
+        rw, rh = pil_roi.size
+        sizes.append(pil_roi.size)
+        if rw > rh * 3:
+            calls.append("header")
+            return ([([[40, 20], [150, 20], [150, 48], [40, 48]], state["header"], 0.99)], None)
+        if rw < rh:
+            calls.append("sidebar")
+            return ([([[10, 40], [70, 40], [70, 65], [10, 65]], "帅帅帅帅帅啊", 0.95)], None)
+        calls.append("chat")
+        texts = ["晚上去吃饭吗"]
+        return ([
+            ([[90, 280], [260, 280], [260, 308], [90, 308]], texts[0], 0.99),
+        ], None)
+
+    single_forwarded = []
+    ns["ocr_engine"] = single_ocr
+    ns["ocr_engine_wide"] = single_ocr
+    ns["grab_wechat_window"] = lambda hwnd: (state["img"], None, 1.0)
+    ns["load_config"] = lambda: {
+        "whitelist_mode": True,
+        "whitelist": ["帅帅帅帅帅啊"],
+        "blacklist": [],
+        "ignored_keywords": [],
+        "enable_image_vision": False,
+        "enable_voice_to_text": False,
+        "webhook": {"enabled": True, "url": "http://127.0.0.1:9/hook", "secret": "", "timeout_seconds": 1},
+    }
+    ns["forward_message_to_webhook"] = lambda cfg, sender, text, image_count=0: (
+        single_forwarded.append((sender, text)) or True
+    )
+    ns["LAST_PROCESSED_SIGNATURE"].clear()
+    ns["LAST_FORWARDED_SIGNATURE"].clear()
+    ns["reset_scan_caches"](chat_only=False)
+
+    # 9a: 顶栏 1 字误识（帅→师）仍容错命中唯一白名单；跳过侧栏 OCR
+    ns["scan_and_reply_wechat"](10002)
+    assert "chat" in calls and "sidebar" not in calls, f"单好友目标会话应 OCR 顶栏+聊天区、跳过侧栏: {calls} sizes={sizes}"
+    assert single_forwarded == [("帅帅帅帅帅啊", "晚上去吃饭吗")], f"容错顶栏应转发给唯一白名单好友: {single_forwarded}"
+
+    # 9b: 画面不变（即使超过 1 秒节流）复用缓存，0 次新增 OCR
+    calls.clear()
+    ns["LAST_FULL_SCAN_TIME"] = 0
+    ns["scan_and_reply_wechat"](10002)
+    assert calls == [], f"静态单好友画面应 0 次新增 OCR: {calls}"
+
+    # 9c: 切到非白名单会话（文件传输助手）-> 只 OCR 顶栏+侧栏，跳过聊天区
+    calls.clear()
+    state["header"] = "文件传输助手"
+    chg = state["img"].copy()
+    ImageDraw.Draw(chg).rectangle([lay1["chat_start_x"] + 10, 10, lay1["chat_start_x"] + 30, 30], fill=(10, 10, 10))
+    state["img"] = chg
+    ns["scan_and_reply_wechat"](10002)
+    assert "chat" not in calls and "sidebar" in calls, f"非白名单会话应跳过聊天区 OCR（保留侧栏红点切入）: {calls}"
+    assert len(single_forwarded) == 1, f"非白名单会话不应转发: {single_forwarded}"
+
+    # 9d: 切回唯一白名单好友并出现新消息 -> 聊天区必须新鲜 OCR（不复用非目标期间的旧缓存）
+    calls.clear()
+    state["header"] = "帅帅帅帅帅啊"
+    chg2 = state["img"].copy()
+    ImageDraw.Draw(chg2).rectangle([lay1["chat_start_x"] + 10, 10, lay1["chat_start_x"] + 30, 30], fill=(240, 240, 240))
+    ImageDraw.Draw(chg2).rectangle([lay1["chat_start_x"] + 100, lay1["header_h"] + 330, lay1["chat_start_x"] + 220, lay1["header_h"] + 350], fill=(255, 255, 255))
+    state["img"] = chg2
+    ns["scan_and_reply_wechat"](10002)
+    assert "chat" in calls and "sidebar" not in calls, f"切回单好友目标会话应 OCR 顶栏+聊天区、跳过侧栏: {calls}"
+    # 同文同位置可能命中已转发签名去重（防重复转发），仅验证确实执行了新鲜 OCR 与门禁放行
+    print("[PASS] 9. 单好友快速路径（顶栏容错命中跳侧栏 / 非目标跳聊天区 / 切回缓存失效）校验通过")
+
+    # 10. 帅帅帅帅帅啊 单好友全场景模拟（真实本地 HTTP webhook 服务 + 签名校验 + 失败重试 + 图文/纯图 + 非目标/群聊拦截）
+    TARGET = "帅帅帅帅帅啊"
+    srv_state = {"requests": [], "status": 200}
+
+    class _HookHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(n)
+            srv_state["requests"].append((dict(self.headers), body))
+            code = srv_state["status"]
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}' if 200 <= code < 300 else b'{"ok":false}')
+
+        def log_message(self, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _HookHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        t10 = {
+            "img": img1.copy(),
+            "header": "帅帅帅帅师啊",  # 1 字 OCR 误识，容错后应命中 TARGET
+            "chat_text": "晚上一起吃饭不？",
+            "sidebar_text": TARGET,
+            "images": [],
+            "chat_calls": 0,
+            "mark": 0,
+        }
+
+        def t10_ocr(pil_roi):
+            rw, rh = pil_roi.size
+            if rw > rh * 3:
+                return ([([[40, 20], [150, 20], [150, 48], [40, 48]], t10["header"], 0.99)], None)
+            if rw < rh:
+                return ([([[10, 40], [70, 40], [70, 65], [10, 65]], t10["sidebar_text"], 0.95)], None)
+            t10["chat_calls"] += 1
+            if not t10["chat_text"]:
+                return ([], None)
+            return ([([[90, 280], [260, 280], [260, 308], [90, 308]], t10["chat_text"], 0.99)], None)
+
+        class _FakeMV:
+            VOICE_FAIL_HINTS = ()
+
+            def is_voice_duration_text(self, text):
+                return False, 0
+
+            def detect_pending_image_bubbles(self, img, layout, res_chat, chat_bubbles):
+                return list(t10["images"])
+
+            def filter_text_bubbles_overlapping_images(self, pending, imgs):
+                return pending
+
+        t10_cfg = {
+            "whitelist_mode": True,
+            "whitelist": [TARGET],
+            "blacklist": [],
+            "ignored_keywords": [],
+            "enable_image_vision": True,
+            "enable_voice_to_text": False,
+            "webhook": {
+                "enabled": True,
+                "url": f"http://127.0.0.1:{port}/hook",
+                "secret": "test-secret",
+                "timeout_seconds": 2,
+            },
+        }
+
+        def mutate_frame(header=False, chat=False):
+            im = t10["img"].copy()
+            t10["mark"] += 1
+            m = t10["mark"]
+            d = ImageDraw.Draw(im)
+            if header:
+                d.rectangle([lay1["chat_start_x"] + 10, 10, lay1["chat_start_x"] + 30, 30], fill=(m * 17 % 255, 0, 0))
+            if chat:
+                d.rectangle(
+                    [lay1["chat_start_x"] + 400, lay1["header_h"] + 330, lay1["chat_start_x"] + 430, lay1["header_h"] + 350],
+                    fill=(0, m * 23 % 255, 0),
+                )
+            t10["img"] = im
+
+        ns["ocr_engine"] = t10_ocr
+        ns["ocr_engine_wide"] = t10_ocr
+        ns["mv_engine"] = _FakeMV()
+        ns["forward_message_to_webhook"] = real_forward_fn
+        ns["grab_wechat_window"] = lambda hwnd: (t10["img"], None, 1.0)
+        ns["load_config"] = lambda: t10_cfg
+        ns["math"] = __import__("math")
+        import datetime as _dt
+        import requests as _requests
+
+        ns["requests"] = _requests
+        ns["datetime"] = _dt.datetime
+        ns["hmac"] = hmac
+        ns["json"] = json
+        ns["LAST_PROCESSED_SIGNATURE"].clear()
+        ns["LAST_FORWARDED_SIGNATURE"].clear()
+        ns["reset_scan_caches"](chat_only=False)
+        ns["LAST_FULL_SCAN_TIME"] = 0
+
+        # 10a: 顶栏 1 字误识容错命中 + 纯文本转发 + 签名正确
+        ns["scan_and_reply_wechat"](10003)
+        assert len(srv_state["requests"]) == 1, f"10a 应收到 1 次 webhook，实际={len(srv_state['requests'])}"
+        hdrs, body = srv_state["requests"][0]
+        payload = json.loads(body.decode("utf-8"))
+        assert payload["source"] == "wechat" and payload["sender"] == TARGET, payload
+        assert payload["text"] == "晚上一起吃饭不？" and payload["image_count"] == 0, payload
+        expect_sig = hmac.new(b"test-secret", body, hashlib.sha256).hexdigest()
+        assert hdrs.get("X-Webhook-Signature") == expect_sig, "10a HMAC 签名不一致"
+        assert "timestamp" in payload and "T" in payload["timestamp"], payload
+
+        # 10b: 同画面重复扫描不重复转发
+        ns["LAST_FULL_SCAN_TIME"] = 0
+        ns["scan_and_reply_wechat"](10003)
+        assert len(srv_state["requests"]) == 1, "10b 静态画面不应重复转发"
+
+        # 10c: webhook 返回 500 时本次不记去重签名，恢复 200 后自动重试成功
+        t10["chat_text"] = "在吗在吗在吗"
+        mutate_frame(chat=True)
+        srv_state["status"] = 500
+        ns["scan_and_reply_wechat"](10003)
+        assert len(srv_state["requests"]) == 2, f"10c 失败尝试应发出请求，实际={len(srv_state['requests'])}"
+        srv_state["status"] = 200
+        ns["LAST_FULL_SCAN_TIME"] = 0
+        ns["scan_and_reply_wechat"](10003)
+        assert len(srv_state["requests"]) == 3, f"10c 恢复后应重试成功，实际={len(srv_state['requests'])}"
+        p3 = json.loads(srv_state["requests"][2][1].decode("utf-8"))
+        assert p3["text"] == "在吗在吗在吗", p3
+        ns["LAST_FULL_SCAN_TIME"] = 0
+        ns["scan_and_reply_wechat"](10003)
+        assert len(srv_state["requests"]) == 3, "10c 重试成功后不应继续重复发送"
+
+        # 10d: 图文消息（image_count=1）
+        t10["chat_text"] = "看这张照片"
+        t10["images"] = [{"box": (0, 0, 10, 10), "img_hash": "img-hash-1", "last_y": 520}]
+        mutate_frame(chat=True)
+        ns["scan_and_reply_wechat"](10003)
+        assert len(srv_state["requests"]) == 4, f"10d 图文应转发，实际={len(srv_state['requests'])}"
+        p4 = json.loads(srv_state["requests"][3][1].decode("utf-8"))
+        assert p4["sender"] == TARGET and p4["text"] == "看这张照片" and p4["image_count"] == 1, p4
+
+        # 10e: 纯图片消息（text 为空，image_count=1）
+        t10["chat_text"] = ""
+        t10["images"] = [{"box": (0, 0, 10, 10), "img_hash": "img-hash-2", "last_y": 560}]
+        mutate_frame(chat=True)
+        ns["scan_and_reply_wechat"](10003)
+        assert len(srv_state["requests"]) == 5, f"10e 纯图应转发，实际={len(srv_state['requests'])}"
+        p5 = json.loads(srv_state["requests"][4][1].decode("utf-8"))
+        assert p5["text"] == "" and p5["image_count"] == 1, p5
+
+        # 10f: 切到非白名单会话（文件传输助手）→ 跳过聊天区 OCR 且不转发
+        t10["header"] = "文件传输助手"
+        t10["chat_text"] = "非白名单消息不应转发"
+        t10["images"] = []
+        t10["chat_calls"] = 0
+        mutate_frame(header=True, chat=True)
+        ns["scan_and_reply_wechat"](10003)
+        assert len(srv_state["requests"]) == 5, "10f 非白名单会话不应转发"
+        assert t10["chat_calls"] == 0, f"10f 非白名单会话应跳过聊天区 OCR，实际调用 {t10['chat_calls']} 次"
+
+        # 10g: 群聊 → 硬熔断、跳过聊天区 OCR、不转发
+        t10["header"] = "家庭群(3)"
+        t10["chat_text"] = "群聊消息不应转发"
+        t10["chat_calls"] = 0
+        mutate_frame(header=True, chat=True)
+        ns["scan_and_reply_wechat"](10003)
+        assert len(srv_state["requests"]) == 5, "10g 群聊不应转发"
+        assert t10["chat_calls"] == 0, f"10g 群聊应跳过聊天区 OCR，实际调用 {t10['chat_calls']} 次"
+
+        # 10h: 切回唯一白名单好友 → 重新触发新鲜 OCR 并转发
+        t10["header"] = TARGET
+        t10["chat_text"] = "切回帅帅后继续转发"
+        t10["chat_calls"] = 0
+        mutate_frame(header=True, chat=True)
+        ns["scan_and_reply_wechat"](10003)
+        assert len(srv_state["requests"]) == 6, f"10h 切回目标应转发，实际={len(srv_state['requests'])}"
+        p6 = json.loads(srv_state["requests"][5][1].decode("utf-8"))
+        assert p6["sender"] == TARGET and p6["text"] == "切回帅帅后继续转发", p6
+        assert t10["chat_calls"] >= 1, "10h 切回目标后应执行聊天区 OCR"
+
+        # 10i: 照片发送验收差分函数（聊天区有变化=成功，仅输入框变化=失败）
+        before = Image.new("RGB", (1000, 700), (245, 245, 245))
+        after = before.copy()
+        ImageDraw.Draw(after).rectangle([400, 280, 560, 420], fill=(230, 120, 60))
+        assert ns["verify_chat_area_changed"](before, after, lay1) is True
+        only_input = before.copy()
+        ImageDraw.Draw(only_input).rectangle([380, 610, 620, 690], fill=(10, 10, 10))
+        assert ns["verify_chat_area_changed"](before, only_input, lay1) is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    print("[PASS] 10. 帅帅帅帅帅啊全场景模拟（签名/去重/失败重试/图文/纯图/非目标/群聊拦截/切回转发/发图验收）校验通过")
 
     print("\n✅ 全部 ROI 裁切与视觉分割线校准测试 PASS，零缺陷！")
 
