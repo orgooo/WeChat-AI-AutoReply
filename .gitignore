@@ -38,6 +38,7 @@ MANIFEST
 # User specific runtime & sensitive configuration
 wechat_config_dev.json
 wechat_config.json
+wechat_db_source.json
 wechat_convo_map.json
 knowledge_base/
 *.pid
@@ -46,6 +47,7 @@ knowledge_base/
 *.corrupt_*.bak
 
 # Environment variables & secrets
+.venv/
 .env
 .env.*
 

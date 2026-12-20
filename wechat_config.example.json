@@ -26,7 +26,14 @@
         "enabled": false,
         "url": "https://example.com/webhook",
         "secret": "",
-        "timeout_seconds": 3
+        "bearer": "",
+        "timeout_seconds": 3,
+        "reply": {
+            "enabled": false,
+            "from_uid": "wkbot",
+            "wait_seconds": 15,
+            "poll_seconds": 0.5
+        }
     },
     "saved_window_rect": [
         100,

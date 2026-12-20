@@ -7,9 +7,11 @@
   4. 无分割线纯色/杂色画布无缝回退原比例公式 + 无 img 参数向后兼容
   5. get_wechat_roi_boxes + ocr_crop_roi（100% 原分辨率 & 超宽轻度缩放）整窗坐标回投精度
   6. scan_and_reply_wechat 三轨像素哈希缓存：静态红点 0 次 OCR、单侧变动仅重跑对应 1 轨 ROI、尺寸变动全轨失效
+  7-11. 纯转发/webhook/OCR/单好友快速路径/发送抗遮挡（后台直达、前台兜底、焦点还原）
 运行：python 回归测试_ROI与分割线校准.py
 """
 import ast
+import ctypes
 import hashlib
 import hmac
 import io
@@ -647,7 +649,260 @@ def run_all_tests():
 
     print("[PASS] 10. 帅帅帅帅帅啊全场景模拟（签名/去重/失败重试/图文/纯图/非目标/群聊拦截/切回转发/发图验收）校验通过")
 
+    run_send_resilience_tests()
+
     print("\n✅ 全部 ROI 裁切与视觉分割线校准测试 PASS，零缺陷！")
+
+
+def run_send_resilience_tests():
+    """11. send_reply_instant 遮挡/后台直达与焦点还原回归（纯逻辑模拟，不操作真实微信）。"""
+    TARGET = "帅帅帅帅帅啊"
+    OTHER = "文件传输助手"
+    CHROME = 132834
+    WX = 263954
+    W, H = 1000, 700
+    lay = {
+        "sidebar_w": 70,
+        "chat_start_x": 380,
+        "header_h": 80,
+        "input_h": 180,
+        "total_w_px": W,
+        "total_h_px": H,
+    }
+
+    class FakeTime:
+        @staticmethod
+        def sleep(_seconds):
+            return None
+
+    state = {}
+
+    def reset_state(**kw):
+        state.clear()
+        state.update({
+            "fg": CHROME,
+            "title": OTHER,
+            "input_focused": False,
+            "clipboard_text": None,
+            "clipboard_image": None,
+            "user_clip": "user-original-clip",
+            "input_has_text": False,
+            "staged_image": False,
+            "msg_sent": False,
+            "activate_called": 0,
+            "clicks": [],
+            "ctrl_calls": [],
+            "key_calls": [],
+            "attached": [],
+            "setfg_calls": [],
+            "ctrl_down": False,
+            "fail_bg_stage": False,
+            "fail_fg_stage": False,
+            "refuse_setfg": 0,
+        })
+        state.update(kw)
+
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return state["fg"]
+
+        def SetForegroundWindow(self, h):
+            state["setfg_calls"].append(h)
+            if state["refuse_setfg"] > 0:
+                state["refuse_setfg"] -= 1
+                return False
+            state["fg"] = h
+            return True
+
+        def BringWindowToTop(self, h):
+            return True
+
+        def AttachThreadInput(self, a, b, attach):
+            state["attached"].append((a, b, bool(attach)))
+            return True
+
+        def GetWindowThreadProcessId(self, h, _ptr):
+            return 1 if h else 0
+
+        def IsWindow(self, _h):
+            return True
+
+        def IsIconic(self, _h):
+            return False
+
+        def ShowWindow(self, _h, _n):
+            return True
+
+        def keybd_event(self, vk, _scan, flags, _extra):
+            down = (flags & 0x0002) == 0
+            if vk == 0x11:
+                state["ctrl_down"] = down
+            elif vk == 0x56 and down and state["ctrl_down"]:
+                if not state["fail_fg_stage"]:
+                    if state["clipboard_image"]:
+                        state["staged_image"] = True
+                    elif state["clipboard_text"] is not None:
+                        state["input_has_text"] = True
+            elif vk == 0x08 and down:
+                state["input_has_text"] = False
+                state["staged_image"] = False
+            elif vk == 0x0D and down:
+                if state["input_has_text"] or state["staged_image"]:
+                    state["msg_sent"] = True
+                    state["input_has_text"] = False
+                    state["staged_image"] = False
+
+    class FakeKernel32:
+        def GetCurrentThreadId(self):
+            return 2
+
+    logs = []
+    send_ns = extract_bot_symbols(
+        {"send_reply_instant", "restore_user_foreground", "input_box_has_text"},
+        extra_ns={
+            "ctypes": ctypes,
+            "time": FakeTime,
+            "user32": FakeUser32(),
+            "kernel32": FakeKernel32(),
+            "log": lambda msg: logs.append(msg),
+        },
+    )
+
+    class FakePyperclip:
+        @staticmethod
+        def paste():
+            return state["user_clip"]
+
+    send_ns["pyperclip"] = FakePyperclip
+    send_ns["compute_wechat_layout"] = lambda w, h, img=None: dict(lay)
+    send_ns["get_wechat_roi_boxes"] = lambda l: {}
+    send_ns["ocr_header"] = lambda img, l: [state["title"]]
+    send_ns["extract_active_chat_title"] = lambda res, l: res[0] if res else ""
+    send_ns["is_name_matched_strict"] = lambda name, names, is_header=False: (name in names, name)
+    send_ns["ocr_sidebar"] = lambda img, l: [(
+        [[100, 200], [200, 200], [200, 220], [100, 220]], TARGET, 0.99
+    )]
+
+    def fake_grab(_hwnd):
+        img = Image.new("RGB", (W, H), (250, 250, 250))
+        d = ImageDraw.Draw(img)
+        d.rectangle([409, 550, 411, 575], fill=(0, 195, 117))  # 微信空输入框绿色聚焦光标
+        if state["input_has_text"]:
+            d.rectangle([430, 548, 650, 575], fill=(30, 30, 30))
+        if state["msg_sent"]:
+            d.rectangle([620, 400, 900, 470], fill=(120, 225, 130))
+        return img, [0, 0, W, H], 1.0
+
+    send_ns["grab_wechat_window"] = fake_grab
+
+    def fake_click(_hwnd, x, y):
+        state["clicks"].append((x, y))
+        if state["title"] != TARGET and y < H - lay["input_h"]:
+            # 模拟微信后台纠偏点击后 Qt 把微信提成前台：用户原前台必须已在函数入口记录
+            state["title"] = TARGET
+            state["fg"] = WX
+        elif y >= H - lay["input_h"]:
+            state["input_focused"] = True
+
+    send_ns["post_click_client_point"] = fake_click
+
+    def fake_ctrl(_hwnd, vk, hold=0.04, settle=0.16):
+        state["ctrl_calls"].append(vk)
+        if vk == 0x56 and state["input_focused"] and not state["fail_bg_stage"]:
+            if state["clipboard_image"]:
+                state["staged_image"] = True
+            elif state["clipboard_text"] is not None:
+                state["input_has_text"] = True
+        return True
+
+    send_ns["_post_ctrl_key_message"] = fake_ctrl
+
+    def fake_key(_hwnd, vk, hold=0.025, settle=0.02):
+        state["key_calls"].append(vk)
+        if vk == 0x0D and (state["input_has_text"] or state["staged_image"]):
+            state["msg_sent"] = True
+            state["input_has_text"] = False
+            state["staged_image"] = False
+        return True
+
+    send_ns["_post_key_message"] = fake_key
+
+    def fake_activate(_hwnd):
+        state["activate_called"] += 1
+        state["fg"] = WX
+        return True
+
+    send_ns["activate_wechat"] = fake_activate
+
+    def fake_copy_text(text, retries=3, delay=0.03):
+        state["clipboard_text"] = text
+        state["clipboard_image"] = None
+        return True
+
+    def fake_copy_image(path, retries=3, delay=0.05):
+        state["clipboard_image"] = path
+        state["clipboard_text"] = None
+        return True
+
+    send_ns["safe_clipboard_copy"] = fake_copy_text
+    send_ns["safe_clipboard_copy_image"] = fake_copy_image
+    send_ns["verify_chat_area_changed"] = lambda pre, post, l: bool(state["msg_sent"])
+    send_ns["verify_diff_bubble_success"] = lambda pre, post, l: True if state["msg_sent"] else False
+
+    # 11a: 空输入框上的绿色聚焦光标不得被误判为文字；深色真实文字必须命中
+    blank = Image.new("RGB", (W, H), (250, 250, 250))
+    ImageDraw.Draw(blank).rectangle([409, 550, 411, 575], fill=(0, 195, 117))
+    assert send_ns["input_box_has_text"](blank, lay) is False, "空输入框绿色光标被误判为文字"
+    filled = blank.copy()
+    ImageDraw.Draw(filled).rectangle([430, 548, 650, 575], fill=(30, 30, 30))
+    assert send_ns["input_box_has_text"](filled, lay) is True, "输入框真实文字未被识别"
+
+    # 11b: 浏览器占前台 + 需从侧栏纠偏切入目标 + 文字后台直达 + 最终焦点还原到原浏览器
+    reset_state(fg=CHROME, title=OTHER)
+    logs.clear()
+    ok = send_ns["send_reply_instant"](WX, [0, 0, W, H], dict(lay), TARGET, "遮挡后台发送测试")
+    assert ok is True, f"遮挡后台文字发送应成功，logs={logs}"
+    assert state["activate_called"] == 0, "后台通道成功时不应调用前台提权 activate_wechat"
+    assert state["fg"] == CHROME, f"发送后前台必须还原为原浏览器 {CHROME}，实际={state['fg']}"
+    assert state["ctrl_calls"] == [0x56] and state["key_calls"] == [0x0D], (state["ctrl_calls"], state["key_calls"])
+    assert len(state["clicks"]) == 2 and state["clicks"][0][1] == 210 and state["clicks"][1][1] >= H - lay["input_h"], state["clicks"]
+    assert any("后台静默秒回成功" in m for m in logs), logs
+
+    # 11c: 浏览器占前台 + 照片后台直达（Ctrl+V 图片剪贴板 + Enter + 聊天区差分验收）
+    reset_state(fg=CHROME, title=TARGET)
+    logs.clear()
+    ok = send_ns["send_reply_instant"](WX, [0, 0, W, H], dict(lay), TARGET, "", image_path="fake-photo.png")
+    assert ok is True, f"遮挡后台照片发送应成功，logs={logs}"
+    assert state["activate_called"] == 0 and state["fg"] == CHROME, (state["activate_called"], state["fg"])
+    assert state["ctrl_calls"] == [0x56] and state["key_calls"] == [0x0D], (state["ctrl_calls"], state["key_calls"])
+    assert any("后台静默发图成功" in m for m in logs), logs
+
+    # 11d: 后台粘贴文字未入框时不得误按 Enter / 不得误判“已发出”，应自动切前台兜底并最终还原焦点
+    reset_state(fg=CHROME, title=TARGET, fail_bg_stage=True)
+    logs.clear()
+    ok = send_ns["send_reply_instant"](WX, [0, 0, W, H], dict(lay), TARGET, "兜底通道测试")
+    assert ok is True, f"后台失败后前台兜底应成功，logs={logs}"
+    assert state["activate_called"] == 1, f"应恰好走一次前台兜底，实际={state['activate_called']}"
+    assert state["fg"] == CHROME, f"兜底发送后前台必须还原为原浏览器，实际={state['fg']}"
+    assert any("后台粘贴未生效" in m for m in logs) and any("前台兜底秒回成功" in m for m in logs), logs
+
+    # 11e: 后台与前台都未能把文字粘入输入框 -> 必须返回失败，绝不能把空输入框当成“发送未验证”
+    reset_state(fg=CHROME, title=TARGET, fail_bg_stage=True, fail_fg_stage=True)
+    logs.clear()
+    ok = send_ns["send_reply_instant"](WX, [0, 0, W, H], dict(lay), TARGET, "双通道失败测试")
+    assert ok is False, f"两通道均未入框必须判失败，logs={logs}"
+    assert state["fg"] == CHROME, f"失败后也要还原原前台，实际={state['fg']}"
+    assert not any("发送未验证" in m for m in logs), logs
+    assert any("发送脱靶告警" in m for m in logs), logs
+
+    # 11f: 焦点还原遇到系统首次拒绝 SetForegroundWindow 时，附件输入兜底重试必须成功
+    reset_state(fg=WX, refuse_setfg=2)
+    logs.clear()
+    assert send_ns["restore_user_foreground"](CHROME, WX) is True
+    assert state["fg"] == CHROME and len(state["setfg_calls"]) >= 3, (state["fg"], state["setfg_calls"])
+    assert any(a == 2 and b == 1 and c for a, b, c in state["attached"]), state["attached"]
+
+    print("[PASS] 11. 发送抗遮挡回归（空框绿光标不误判 / 文字后台直达 / 照片后台直达 / 前台兜底 / 双失败不误报 / 焦点还原重试）校验通过")
 
 
 if __name__ == "__main__":

@@ -136,8 +136,10 @@ WeChat-AI-AutoReply/
 ├── ui/                           # 自研纯 PySide6 主题、图标、组件、页面与弹窗 (theme.py / icons.py / widgets.py / pages.py / dialogs.py)
 ├── knowledge_base.py             # 轻量级本地个人知识库引擎 (多格式解析 + 直通/BM25 双模式检索)
 ├── media_vision.py               # 多模态视觉裁图与微信语音安全「转文字」感知模块
+├── wx4_db/                       # (可选) 微信 4.x 本地数据库只读接收 + 发出内容核对（见 wx4_db/README.md）
 ├── kill_wechat_bot_dev.py        # 安全进程清理终结脚本 (精准定向关闭守护)
 ├── wechat_config.example.json    # 工业级通用脱敏配置文件模板
+├── wechat_db_source.example.json # (可选) 读库接收配置模板（独立于会被 GUI 覆盖的主配置）
 ├── requirements.txt              # Python 依赖清单
 ├── .gitignore                    # 工业级排除规则 (严防私密配置、知识库与日志外泄)
 ├── LICENSE                       # GNU AGPL-3.0 开源许可证
@@ -146,10 +148,27 @@ WeChat-AI-AutoReply/
 
 ---
 
+## 📚 可选增强：微信 4.x 读库接收 (`wx4_db/`)
+
+默认（文件 `wechat_db_source.json` 不存在或 `enabled=false`）仍为纯界面 OCR 方案。
+启用后，后台线程只读解密微信 4.x 本地数据库来检测白名单好友的新消息（文本/图片/引用回复等），
+并把每条气泡逐条转发给 noway；读库正常时界面 OCR 不再重复转发同一气泡（仅保留发送/纠偏职责），
+读库失败自动退回界面 OCR 兜底。每次界面发出回复后还会异步核对数据库实际入库内容，
+发现「只发出字面量 v」「根本没发出」等情况时输出 `⚠️ [读库核对]` 告警（不自动重试）。
+
+配置写在同目录独立的 `wechat_db_source.json`（模板：`wechat_db_source.example.json`），
+不会被控制中心 GUI 重写。详细配置项、运行要求、已知限制与第三方署名见 [`wx4_db/README.md`](wx4_db/README.md)。
+
+> 读库模块改编自 [Moect](https://github.com/mofan6/Moect)（GPL-3.0）的微信 4.x 解密子集，
+> 按 AGPL-3.0 第 13 条兼容组合并继续以 AGPL-3.0 整体分发。
+
+---
+
 ## ⚠️ 免责声明 (Disclaimer)
 
 1. 本项目仅供技术交流与计算机视觉/自动化技术学习研究使用；
-2. 本项目不涉及任何反编译、DLL 注入或针对微信协议的破解篡改，全流程遵循 Windows 标准窗口消息与辅助感知交互规范；
+2. 默认的界面自动化方案不涉及反编译、DLL 注入或针对微信协议的破解篡改，全流程遵循 Windows 标准窗口消息与辅助感知交互规范；
+   可选的 `wx4_db/` 读库接收模块仅在本机只读解密已登录微信 4.x 的本地数据库用于消息检测与发出核对，不修改微信程序、不写微信数据库、不发送任何微信协议请求；
 3. 请合理配置并使用自动化助手，使用者须自行承担使用过程中的相关法律与合规责任。
 
 ---

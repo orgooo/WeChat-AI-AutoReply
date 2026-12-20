@@ -1,0 +1,12 @@
+{
+    "enabled": true,
+    "poll_seconds": 0.2,
+    "account_wxid": "",
+    "db_storage": "",
+    "targets": {
+        "好友备注A": "wxid_xxxxxxxxxxxxxxxx"
+    },
+    "startup_catchup_seconds": 180,
+    "verify_outgoing": true,
+    "verify_timeout_seconds": 5.0
+}
