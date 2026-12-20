@@ -296,6 +296,7 @@ LAST_CHAT_OCR = None
 LAST_PARSED_CHAT_KEY = None
 LAST_PARSED_CHAT_BUBBLES = None
 _LAST_CALIBRATED_LOG_KEY = None
+_LAST_CALIBRATED_VALUES = None
 # 微信被最小化时的“暂停监听”边沿标记（只用于避免重复刷日志）
 _WECHAT_ICONIC_PAUSED = False
 
@@ -514,7 +515,7 @@ def detect_wechat_dividers(arr_rgb, base_layout):
     自动定位 chat_start_x / sidebar_w / header_h / input_h 真实像素位置，
     完美适配手动拖拽分隔条、超宽屏/最大化及 200% DPI 场景；任意边界不达标即自动回退原比例。
     """
-    global _LAST_CALIBRATED_LOG_KEY
+    global _LAST_CALIBRATED_LOG_KEY, _LAST_CALIBRATED_VALUES
     if arr_rgb is None or not isinstance(arr_rgb, np.ndarray) or arr_rgb.ndim != 3:
         return base_layout
     H, W = arr_rgb.shape[:2]
@@ -607,12 +608,22 @@ def detect_wechat_dividers(arr_rgb, base_layout):
         )
         log_key = (W, H, sidebar_w, chat_start_x, header_h, input_h)
         if shifted and log_key != _LAST_CALIBRATED_LOG_KEY:
-            _LAST_CALIBRATED_LOG_KEY = log_key
-            log(
-                f"📐 [分割线自动校准] {W}x{H} -> "
-                f"sidebar_w={sidebar_w}, chat_start_x={chat_start_x}, "
-                f"header_h={header_h}, input_h={input_h} (命中: {','.join(calibrated_fields)})"
-            )
+            vals = (sidebar_w, chat_start_x, header_h, input_h)
+            prev = _LAST_CALIBRATED_VALUES
+            # 分割线检测有 ±1px 抖动（如 83/84、383/384）：与上次实际打印值相近时不重复刷日志
+            if not (
+                prev is not None
+                and _LAST_CALIBRATED_LOG_KEY is not None
+                and (W, H) == (_LAST_CALIBRATED_LOG_KEY[0], _LAST_CALIBRATED_LOG_KEY[1])
+                and all(abs(a - b) <= 2 for a, b in zip(vals, prev))
+            ):
+                _LAST_CALIBRATED_LOG_KEY = log_key
+                _LAST_CALIBRATED_VALUES = vals
+                log(
+                    f"📐 [分割线自动校准] {W}x{H} -> "
+                    f"sidebar_w={sidebar_w}, chat_start_x={chat_start_x}, "
+                    f"header_h={header_h}, input_h={input_h} (命中: {','.join(calibrated_fields)})"
+                )
     return result
 
 def compute_wechat_layout(W, H, img=None):
@@ -1421,10 +1432,13 @@ def _send_key_sync(hwnd, msg, vk, lparam, timeout_ms=400):
 def _post_ctrl_key_message(hwnd, vk, hold=0.04, settle=0.16):
     """后台投递 Ctrl+<vk>：不激活微信、不调用 keybd_event / 物理键盘。
 
-    短暂把本线程附加到微信 UI 线程的输入队列，仅在该队列里设置 Ctrl 按下状态，
-    再**同步**向微信窗口投递键消息（SendMessageTimeout，处理完才返回）；微信 Qt
-    处理按键时一定能读到 Ctrl 按下，避免 PostMessage 异步延迟导致 Ctrl 状态被
-    提前还原、V 被当普通字符键入（就是消息里莫名发个 v 的根因）。
+    短暂把本线程附加到微信 UI 线程的输入队列并在该队列里设置 Ctrl 按下状态，
+    再**同步**向微信窗口投递键消息（SendMessageTimeout，处理完才返回）。
+
+    2026-12-20 再加固：除线程键盘表外，另显式投递 VK_CONTROL 的 WM_KEYDOWN/UP
+    （真实 Ctrl 键消息）。实测仅 SetKeyboardState 时仍偶发把 Ctrl+V 当字面量 v
+    键入（Qt 的修饰键判定有自身键事件状态路径，不只看键盘表）；两条路径都喂到，
+    并在 send_reply_instant 里加了内容不符时的后台清空重试，不再直接切前台。
     随后立即还原键盘状态并解绑，用户前台窗口和物理键盘全程不受影响。
     """
     wx_thread = 0
@@ -1453,9 +1467,17 @@ def _post_ctrl_key_message(hwnd, vk, hold=0.04, settle=0.16):
         scan = user32.MapVirtualKeyW(int(vk), 0) & 0xFF
         down_lp = 1 | (scan << 16)
         up_lp = down_lp | (1 << 30) | (1 << 31)
+        # 显式 Ctrl 键消息（VK_CONTROL）：覆盖只看自身键事件状态的 Qt 修饰键判定
+        scan_ctrl = user32.MapVirtualKeyW(0x11, 0) & 0xFF
+        c_down_lp = 1 | (scan_ctrl << 16)
+        c_up_lp = c_down_lp | (1 << 30) | (1 << 31)
+        _send_key_sync(hwnd, 0x0100, 0x11, c_down_lp)
+        time.sleep(0.015)
         ok_down = _send_key_sync(hwnd, 0x0100, int(vk), down_lp)
         time.sleep(hold)
         ok_up = _send_key_sync(hwnd, 0x0101, int(vk), up_lp)
+        time.sleep(0.015)
+        _send_key_sync(hwnd, 0x0101, 0x11, c_up_lp)
         if settle > 0:
             time.sleep(settle)
         return ok_down and ok_up
@@ -2230,6 +2252,42 @@ NOWAY_REPLY_LISTEN = ("127.0.0.1", 18081)
 NOWAY_REPLY_PATH = "/noway/reply"
 # noway 推送回来的执行结果（HTTP 线程入队，主循环发给微信）
 NOWAY_REPLY_QUEUE = queue.Queue()
+# 入队唤醒事件：HTTP 回调线程 put 后 set()；主循环等待休眠时立刻醒来发微信，
+# 不必空等 check_interval_seconds（默认 0.8s）整段间隔。
+NOWAY_REPLY_WAKE = threading.Event()
+# 发送回发后短暂跳过高开销的 OCR 扫描：发完一条会 reset 缓存，若立刻整窗 OCR 自己刚发出的
+# 气泡（0.5~1.5s），期间新到的 noway 推送只能干等。冷却期内仍优先处理队列/读库转发。
+SCAN_SKIP_OCR_UNTIL = 0.0
+# 顶栏 OCR 像素缓存：(layout_sig, rois["header"] 区域 MD5, res_header)
+# 顶栏标题像素不变时直接复用上次 OCR 结果（一次 ocr_header 实测约 180~320ms）；
+# 发送前核验与后台扫描共用，切换聊天/尺寸变化时自动失效重算。
+_HEADER_OCR_CACHE = None
+
+
+def get_header_ocr_cached(img, layout):
+    global _HEADER_OCR_CACHE
+    try:
+        arr = np.asarray(img)
+        H, W = arr.shape[:2]
+        rois = get_wechat_roi_boxes(layout)
+        x1, y1, x2, y2 = rois["header"]
+        h = hashlib.md5(arr[y1:y2, x1:x2].tobytes()).hexdigest()
+        sig = (
+            int(W), int(H),
+            int(layout.get("sidebar_w", 0)), int(layout.get("chat_start_x", 0)),
+            int(layout.get("header_h", 0)), int(layout.get("input_h", 0)),
+        )
+        c = _HEADER_OCR_CACHE
+        if c is not None and c[0] == sig and c[1] == h:
+            return c[2]
+        res = ocr_header(img, layout)
+        _HEADER_OCR_CACHE = (sig, h, res)
+        return res
+    except Exception:
+        try:
+            return ocr_header(img, layout)
+        except Exception:
+            return []
 # 已转发、还没收到结果的「命令」数：只有 > 0 时才把命令回执回发微信，
 # 避免把启动通知/定时告警也转发给好友。at = 最近一次转发时刻（超时自动作废）。
 # 接管会话流（noway 报文带 push=true：移交摘要/对方消息/我方回显/离开留痕）
@@ -2317,9 +2375,11 @@ def init_db_receiver(cfg):
 
 
 def process_db_incoming(cfg, hwnd, rect, layout):
-    """把读库线程发现的新消息逐条推给 noway；若结果立即回调则当场回发微信。
+    """把读库线程发现的新消息逐条推给 noway（不阻塞等回执）。
 
-    返回 True 表示已发送了一条 noway 回复（窗口已变动，调用方需重置缓存并重扫）。
+    返回 True 表示已直接发送了一条 noway 回包（窗口已变动，调用方需重置缓存并重扫）。
+    noway 回执改由入队唤醒事件驱动：HTTP 回调 set() → 主循环醒来 → scan 开头
+    drain_noway_replies 统一发，转发完立即返回不拖住后续接管流。
     """
     rx = DB_RECEIVER
     if rx is None or time.time() < DB_INCOMING_NEXT_TRY[0]:
@@ -2333,7 +2393,6 @@ def process_db_incoming(cfg, hwnd, rect, layout):
     if not items:
         return False
 
-    forwarded_any = False
     for idx, item in enumerate(items):
         target = str(item.get("target") or "")
         text = str(item.get("text") or "")
@@ -2341,7 +2400,6 @@ def process_db_incoming(cfg, hwnd, rect, layout):
         if not target:
             continue
         if forward_message_to_webhook(cfg, target, text, image_count):
-            forwarded_any = True
             NOWAY_AWAITING["n"] += 1
             NOWAY_AWAITING["at"] = time.time()
             NOWAY_LAST_TARGET["name"] = target
@@ -2354,15 +2412,9 @@ def process_db_incoming(cfg, hwnd, rect, layout):
             DB_INCOMING_NEXT_TRY[0] = time.time() + 0.5
             break
 
-    # 与 OCR 转发路径一致：最多等 noway 回调 2 秒，结果到了立刻回发微信；
-    # 多次回发由后续扫描通过 drain_noway_replies 逐条送出。
-    if forwarded_any and time.time() >= _NOWAY_REPLY_NEXT_TRY[0]:
-        try:
-            reply_item = NOWAY_REPLY_QUEUE.get(timeout=2.0)
-        except queue.Empty:
-            reply_item = None
-        if reply_item is not None and _send_noway_reply(reply_item, hwnd, rect, layout):
-            return True
+    # 不再阻塞等 noway 回执（原先 get(timeout=2.0) 会拖住主循环、让同时到达的
+    # 接管流推送在队列里干等）：回执到达时回调线程 set() 唤醒事件，主循环立刻
+    # 在下一轮 scan 开头的 drain_noway_replies 里统一发。
     return False
 
 
@@ -2439,6 +2491,7 @@ class _NowayReplyHandler(BaseHTTPRequestHandler):
             item = None
         if item is not None:
             NOWAY_REPLY_QUEUE.put(item)
+            NOWAY_REPLY_WAKE.set()
         body = b'{"ok": true}'
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -2588,26 +2641,33 @@ def _send_noway_reply(item, hwnd, rect, layout):
 
 
 def drain_noway_replies(hwnd, rect, layout):
-    """把 noway 推送的执行结果（文本或照片）发给微信好友（每次最多发一条）。
+    """把 noway 推送队列里**所有**待回发的消息按顺序发给微信好友。
 
-    返回 True 表示发了消息，调用方应重置缓存并结束本轮扫描
-    （发送会改动聊天窗口像素）。
+    2026-12-20 提速：不再一轮只发一条（之前每条都要白等一个主循环周期 0.8s+重扫）。
+    一次调用清空队列（单轮最多 20 条保险丝）；返回 True 表示本轮至少发了一条，
+    调用方需重置缓存并结束本轮扫描（发送会改动聊天窗口像素）；若队列仍有剩
+    主循环会用 0.05s 短间隔继续下一轮。
     """
     if time.time() < _NOWAY_REPLY_NEXT_TRY[0]:
         return False
-    while True:
+    sent_any = False
+    handled = 0
+    while handled < 20:
         try:
             item = NOWAY_REPLY_QUEUE.get_nowait()
         except queue.Empty:
-            return False
+            break
+        handled += 1
         res = _send_noway_reply(item, hwnd, rect, layout)
         if res:
-            return True
+            sent_any = True
+            continue
         if res is None:
-            # 发送失败已重新入队并设置退避：先结束本轮，避免同轮死循环
+            # 发送失败已重新入队并设置退避：结束本轮，避免同轮死循环
             _NOWAY_REPLY_NEXT_TRY[0] = max(_NOWAY_REPLY_NEXT_TRY[0], time.time() + 0.4)
-            return False
+            break
         # False = 本条无需发送/已丢弃（如非等待中的命令回执）：继续看队列里下一条
+    return sent_any
 
 def count_green_bubble_metrics(img, layout):
     """
@@ -2858,11 +2918,9 @@ def input_box_content_ok(img, layout, expected_text, strict_unreadable=True):
                 return True
 
         if exp in got and len(got) - len(exp) <= extra_allow:
-            if (not has_symbol) and strict_unreadable:
-                extra_txt = got.replace(exp, "", 1)
-                if extra_txt and extra_txt.isascii() and extra_txt.isalpha():
-                    log(f"⚠️ [输入框内容核对不符] 输入框内容多出字母「{extra_txt[:10]}」（疑似残留/丢修饰键），预期「{exp_first[:30]}」，实际「{got[:30]}」")
-                    return False
+            # 预期正文已完整命中：多出的少量字符通常是 OCR 把标点（？/！）误识成 l/v 等字母
+            # （如「二   ？」OCR 成「二l」），直接放行，避免误触发 1~3 秒后台清空/前台提权重试。
+            # 真丢 Ctrl 修饰键时只会键入单个字母且不含预期正文，已被上面的单字母分支拦截。
             return True
 
         head = exp[:min(2, len(exp))]
@@ -3205,9 +3263,12 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None)
     cur_W, cur_H = img_now.size
     cur_layout = compute_wechat_layout(cur_W, cur_H, img_now)
     cur_rois = get_wechat_roi_boxes(cur_layout)
+    # 首轮尝试直接复用发送前核验刚抓的画面作为基线，省掉一次整窗抓图（约 50~100ms）
+    preflight_img = img_now
 
     # 阶段 1（95%+ 极速路径）：仅裁切顶栏标题区 100% 原始分辨率 OCR（免整窗扫描，兼容 200% DPI）
-    res_hdr_now = ocr_header(img_now, cur_layout)
+    # 顶栏像素与上次已核验的完全一致时直接走缓存（省 ~180~320ms）
+    res_hdr_now = get_header_ocr_cached(img_now, cur_layout)
     cur_title = extract_active_chat_title(res_hdr_now, cur_layout)
     is_right_target = _header_title_matches(cur_title, [target])[0] if cur_title else False
 
@@ -3239,13 +3300,14 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None)
             chk_W, chk_H = img_chk.size
             chk_layout = compute_wechat_layout(chk_W, chk_H, img_chk)
             chk_rois = get_wechat_roi_boxes(chk_layout)
-            res_hdr = ocr_header(img_chk, chk_layout)
+            res_hdr = get_header_ocr_cached(img_chk, chk_layout)
             chk_title = extract_active_chat_title(res_hdr, chk_layout)
             if not (chk_title and _header_title_matches(chk_title, [target])[0]):
                 log(f"🚫 [安全熔断] 纠偏后顶栏仍为【{chk_title or '非目标'}】，点击未生效，放弃本次发送防串发！")
                 restore_user_foreground(user_orig_hwnd, hwnd)
                 return False
             cur_W, cur_H, cur_layout = chk_W, chk_H, chk_layout
+            preflight_img = img_chk
             log(f"🎯 [后台静默纠偏] 已重新切入【{target}】聊天视窗（顶栏复核通过）")
         else:
             log(f"🚫 [安全熔断] 未在列表中定位到目标【{target}】，放弃本次发送以防串发！")
@@ -3280,7 +3342,11 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None)
         time.sleep(0.02)
 
         # 2. 发送前基线图像抓取 (用于差分验收；PrintWindow 不受其他窗口遮挡影响)
-        img_pre, _, _ = grab_wechat_window(hwnd)
+        #    首轮复用 preflight_img（刚抓过且布局一致），仅后续尝试重抓，省一次整窗截图。
+        if attempt == 1 and preflight_img is not None:
+            img_pre = preflight_img
+        else:
+            img_pre, _, _ = grab_wechat_window(hwnd)
         if not img_pre or img_pre.size[0] < 300 or img_pre.size[1] < 200:
             log(f"⚠️ [发送前抓图失败(尝试 {attempt}/2)] 无法获取完整微信画面，跳过本次尝试...")
             time.sleep(0.08)
@@ -3297,7 +3363,7 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None)
         if not use_foreground:
             # 3A. 后台通道：不激活微信、不抢物理键盘，遮挡/浏览器全屏/离屏均可投递
             post_click_client_point(hwnd, input_safe_x, input_safe_y)
-            time.sleep(0.04)
+            time.sleep(0.025)
 
             if had_residue:
                 clear_input_box_background(hwnd)
@@ -3309,37 +3375,34 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None)
                     time.sleep(0.05)
                     continue
 
-            paste_ok = _post_ctrl_key_message(hwnd, 0x56, hold=0.04, settle=0.18)  # Ctrl+V
-            if not paste_ok:
-                log(f"⚠️ [后台粘贴投递失败(尝试 {attempt}/2)] 登录/输入队列未接收，切换前台提权兜底重试...")
+            # 后台粘贴：内容核对失败（常见是 Ctrl 丢失只剩字面量 v）时先清空在后台重试一次，
+            # 仍不行才切前台兜底——避免每次偶发抖动都吃 2~3s 前台提权。
+            bg_ok = False
+            for bg_try in (1, 2):
+                paste_ok = _post_ctrl_key_message(hwnd, 0x56, hold=0.04, settle=0.14)  # Ctrl+V
+                if not paste_ok:
+                    log(f"⚠️ [后台粘贴投递失败(尝试 {attempt}/2)] 登录/输入队列未接收，切换前台提权兜底重试...")
+                    break
+                # 文字必须先确认已经进入输入框，再按 Enter；否则空输入框按 Enter 会被误当成“已发出”。
+                # 照片粘贴后先确认输入框出现图片预览（缩略图墨迹）再按 Enter。
+                img_stage, _, _ = grab_wechat_window(hwnd)
+                staged_ok = bool(img_stage and input_box_has_text(img_stage, cur_layout))
+                if not staged_ok:
+                    log(f"⚠️ [后台{'照片' if image_path else ''}粘贴未生效(尝试 {attempt}/2)] 输入框未出现待发{'图片预览' if image_path else '文字'}，切换前台提权兜底重试...")
+                    break
+                if image_path or input_box_content_ok(img_stage, cur_layout, final_reply):
+                    bg_ok = True
+                    break
+                if bg_try == 1:
+                    log(f"⚠️ [后台粘贴内容异常(尝试 {attempt}/2)] 输入框内容与预期回复不符（疑似 Ctrl 修饰丢失），清空后后台重试一次...")
+                    clear_input_box_background(hwnd)
+                    time.sleep(0.05)
+                    continue
+                log(f"⚠️ [后台粘贴内容异常(尝试 {attempt}/2)] 输入框内容与预期回复不符（Ctrl 修饰可能丢失，如只键入了字面量 v），切换前台提权兜底重试...")
+            if not bg_ok:
                 restore_user_foreground(user_orig_hwnd, hwnd)
                 time.sleep(0.05)
                 continue
-
-            if not image_path:
-                # 文字必须先确认已经进入输入框，再按 Enter；否则空输入框按 Enter 会被误当成“已发出”
-                img_stage, _, _ = grab_wechat_window(hwnd)
-                staged_ok = bool(img_stage and input_box_has_text(img_stage, cur_layout))
-                if not staged_ok:
-                    log(f"⚠️ [后台粘贴未生效(尝试 {attempt}/2)] 输入框未出现待发文字，切换前台提权兜底重试...")
-                    restore_user_foreground(user_orig_hwnd, hwnd)
-                    time.sleep(0.05)
-                    continue
-                if not input_box_content_ok(img_stage, cur_layout, final_reply):
-                    log(f"⚠️ [后台粘贴内容异常(尝试 {attempt}/2)] 输入框内容与预期回复不符（Ctrl 修饰可能丢失，如只键入了字面量 v），切换前台提权兜底重试...")
-                    restore_user_foreground(user_orig_hwnd, hwnd)
-                    time.sleep(0.05)
-                    continue
-            else:
-                # 照片粘贴后先确认输入框出现图片预览（缩略图墨迹）再按 Enter；原逻辑直接
-                # staged_ok=True 按 Enter，粘贴异常时可能把空框/错误内容发出后靠聊天区差分才发现。
-                img_stage, _, _ = grab_wechat_window(hwnd)
-                staged_ok = bool(img_stage and input_box_has_text(img_stage, cur_layout))
-                if not staged_ok:
-                    log(f"⚠️ [后台照片粘贴未生效(尝试 {attempt}/2)] 输入框未出现图片预览，切换前台提权兜底重试...")
-                    restore_user_foreground(user_orig_hwnd, hwnd)
-                    time.sleep(0.05)
-                    continue
 
             enter_ok = _post_key_message(hwnd, 0x0D, hold=0.025, settle=0.0)  # Enter 发送
             if not enter_ok:
@@ -3422,12 +3485,20 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None)
                 restore_user_foreground(user_orig_hwnd, hwnd)
 
         # 5. 渲染沉降与差分闭环验收（文字看绿底气泡增量，照片看聊天区像素变化）
-        time.sleep(0.38)  # 等待微信 Qt5 气泡动画与排版彻底沉降
+        # 2026-12-20 提速：原先固定白等 0.38s；现先等 0.12s 抓图验收，判定未过再补等
+        # 0.20s 复验一拍（Qt5 偶发渲染慢），既省时间又不误判重发。
+        time.sleep(0.12)
         img_post, _, _ = grab_wechat_window(hwnd)
         restore_user_foreground(user_orig_hwnd, hwnd)
 
         if image_path:
             verdict_img = verify_chat_area_changed(img_pre, img_post, cur_layout)
+            if verdict_img is False:
+                time.sleep(0.20)
+                img_post2, _, _ = grab_wechat_window(hwnd)
+                if img_post2 is not None:
+                    img_post = img_post2
+                    verdict_img = verify_chat_area_changed(img_pre, img_post, cur_layout)
             if verdict_img is True:
                 send_success = True
                 success_mode = "foreground" if use_foreground else "background"
@@ -3442,6 +3513,12 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None)
             time.sleep(0.12)
             continue
         verdict = verify_diff_bubble_success(img_pre, img_post, cur_layout)
+        if verdict is False:
+            time.sleep(0.20)
+            img_post2, _, _ = grab_wechat_window(hwnd)
+            if img_post2 is not None:
+                img_post = img_post2
+                verdict = verify_diff_bubble_success(img_pre, img_post, cur_layout)
         if verdict is True:
             send_success = True
             success_mode = "foreground" if use_foreground else "background"
@@ -3501,7 +3578,7 @@ def scan_and_reply_wechat(hwnd):
     global LAST_CHAT_HASH, LAST_SIDEBAR_HASH, LAST_HEADER_HASH, LAST_FULL_SCAN_TIME
     global LAST_LAYOUT_KEY, LAST_HEADER_OCR, LAST_SIDEBAR_OCR, LAST_CHAT_OCR
     global LAST_PARSED_CHAT_KEY, LAST_PARSED_CHAT_BUBBLES
-    global _WECHAT_ICONIC_PAUSED
+    global _WECHAT_ICONIC_PAUSED, SCAN_SKIP_OCR_UNTIL
     ensure_default_desktop()
     # 微信被最小化时客户区不渲染 (GetWindowRect 只剩 157x25 占位)，此时无图可抓，直接跳过本轮，
     # 严禁擅自后台强行 SW_RESTORE 打断用户操作。
@@ -3517,7 +3594,16 @@ def scan_and_reply_wechat(hwnd):
     except Exception:
         pass
     cfg = load_config()
-    
+
+    # 队列里有 noway 待回发消息时先发再抓图：send_reply_instant 自己会抓图核验，
+    # 无需在发送前先整窗 PrintWindow + 算分割线布局，省掉 ~50~100ms 启动延迟。
+    if (not NOWAY_REPLY_QUEUE.empty()
+            and time.time() >= _NOWAY_REPLY_NEXT_TRY[0]):
+        if drain_noway_replies(hwnd, None, None):
+            SCAN_SKIP_OCR_UNTIL = time.time() + 0.8
+            reset_scan_caches(chat_only=False)
+            return
+
     img_wechat, rect, scale = grab_wechat_window(hwnd)
     if not img_wechat:
         return
@@ -3530,12 +3616,39 @@ def scan_and_reply_wechat(hwnd):
     layout = compute_wechat_layout(W, H, arr_wechat)
     # noway 推送的执行结果优先处理：发送会改动聊天窗口，发完本轮重扫
     if drain_noway_replies(hwnd, rect, layout):
+        SCAN_SKIP_OCR_UNTIL = time.time() + 0.8
         reset_scan_caches(chat_only=False)
         return
     # 读库接收的新消息：逐条转发 noway；若命令结果立即返回则当场回发微信
     if process_db_incoming(cfg, hwnd, rect, layout):
         reset_scan_caches(chat_only=False)
         return
+    # 刚发完回发后的短暂冷却：跳过高开销整窗 OCR（避免把自己发出的绿气泡再 OCR 一遍
+    # 阻塞新到的推送）；队列/读库处理已在上方优先完成。
+    if time.time() < SCAN_SKIP_OCR_UNTIL:
+        return
+    # ⚡ 极速常驻路径：读库接收已接管白名单唯一好友时，界面 OCR 只是兜底；
+    # 当前顶栏仍是该好友（像素缓存命中，耗时 ~0.2ms）就直接返回，跳过整窗
+    # chat/sidebar OCR（实测各 ~1.2s）。此前一次 OCR 扫描会阻塞新到的 noway 推送 1~3 秒。
+    try:
+        if cfg.get("whitelist_mode", True):
+            wl_fast = [w for w in (cfg.get("whitelist") or []) if isinstance(w, str) and w.strip()]
+            if len(wl_fast) == 1:
+                res_hdr_fast = get_header_ocr_cached(img_wechat, layout)
+                title_fast = extract_active_chat_title(res_hdr_fast, layout)
+                if title_fast:
+                    matched_fast, target_fast = _header_title_matches(title_fast, wl_fast)
+                    if matched_fast and not is_group_chat_name(title_fast) and _db_receiver_covers(target_fast):
+                        LAST_LAYOUT_KEY = (
+                            W, H,
+                            layout["sidebar_w"], layout["chat_start_x"],
+                            layout["header_h"], layout["input_h"],
+                        )
+                        LAST_HEADER_OCR = res_hdr_fast
+                        LAST_FULL_SCAN_TIME = time.time()
+                        return
+    except Exception:
+        pass
     rois = get_wechat_roi_boxes(layout)
     
     # -------------------------------------------------------------------------
@@ -3588,7 +3701,7 @@ def scan_and_reply_wechat(hwnd):
     # 顶栏轨道优先：标题是目标判定的前提，据此可跳过无关轨道的 OCR
     header_changed = layout_changed or (curr_header_hash != LAST_HEADER_HASH) or (LAST_HEADER_OCR is None)
     if header_changed:
-        LAST_HEADER_OCR = ocr_header(img_wechat, layout)
+        LAST_HEADER_OCR = get_header_ocr_cached(img_wechat, layout)
         LAST_HEADER_HASH = curr_header_hash
     res_header = LAST_HEADER_OCR or []
     active_right_title = extract_active_chat_title(res_header, layout)
@@ -3897,14 +4010,8 @@ def scan_and_reply_wechat(hwnd):
                         _lru_set(LAST_FORWARDED_SIGNATURE, current_active_target, current_sig)
                         if not all_ok:
                             log("⚠️ [Noway] 部分气泡转发失败（已跳过重试防重复）")
-                        # 等 noway 推送（本地队列事件，最多 2s）：结果一到就当场回发，
-                        # 不必等下一轮扫描（一轮扫描要 OCR，约 1s）。
-                        try:
-                            reply_item = NOWAY_REPLY_QUEUE.get(timeout=2.0)
-                        except queue.Empty:
-                            reply_item = None
-                        if reply_item is not None and _send_noway_reply(reply_item, hwnd, rect, layout):
-                            reset_scan_caches(chat_only=False)
+                        # 不阻塞等 noway 回执：回执到达 set() 唤醒事件，主循环随即在
+                        # 下一轮 scan 开头的 drain_noway_replies 里发送。
                 # 转发成功即推进已处理签名，避免每轮重复沉降
                 if forwarded:
                     _lru_set(LAST_PROCESSED_SIGNATURE, current_active_target, current_sig)
@@ -3999,7 +4106,12 @@ def main_loop():
                     _WECHAT_ICONIC_PAUSED = False
             cfg = load_config()
             interval = cfg_float(cfg, "check_interval_seconds", 0.8)
-            time.sleep(interval)
+            # 队列里还有待回发（连发/突发）：只让出 0.05s 马上发下一条（原先 0.8s）；
+            # 平时用事件等待：noway 回调入队即 set()，立刻醒来发微信，不必空等整段间隔。
+            if not NOWAY_REPLY_QUEUE.empty() and time.time() >= _NOWAY_REPLY_NEXT_TRY[0]:
+                interval = 0.05
+            NOWAY_REPLY_WAKE.wait(interval)
+            NOWAY_REPLY_WAKE.clear()
         except Exception as e:
             log(f"⚠️ [主循环未捕获异常] {e}")
             time.sleep(1.0)

@@ -104,6 +104,25 @@ def _is_port_listening(port: int, timeout: float = 0.25) -> bool:
         return False
 
 
+def _strip_ansi_text(text: str) -> str:
+    """去掉 tracing 输出的 ANSI 颜色控制序列（日志面板纯文本显示用）。"""
+    if not text or chr(27) not in text:
+        return text
+    out = []
+    i = 0
+    n = len(text)
+    esc = chr(27)
+    while i < n:
+        if text[i] == esc and i + 1 < n and text[i + 1] == "[":
+            j = text.find("m", i + 2)
+            if j != -1:
+                i = j + 1
+                continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
 def _read_file_tail(path: str, max_bytes: int = 1200) -> str:
     """读日志文件末尾若干行（去 ANSI 颜色），用于 noway 启动失败时回显原因。"""
     try:
@@ -494,6 +513,8 @@ class WeChatBotGUI(FramelessMainWindow):
         self._config_load_error: str | None = None
         self.config_data = self.load_config()
         self.log_pos = 0
+        self.noway_log_pos = 0
+        self._log_source = "bot"  # bot = wechat_bot_dev.log; noway = noway/logs/local_stdout.txt
         self._log_gen = 0
         self._log_lock = threading.Lock()
         self.is_monitoring = True
@@ -501,6 +522,11 @@ class WeChatBotGUI(FramelessMainWindow):
         self._bot_pid_lock = threading.Lock()
         self._cached_bot_pid = None
         self._bot_action_busy = False
+        self._bot_user_stopped = False
+        self._bot_down_ticks = 0
+        self._bot_auto_retry_after = 0.0
+        self._last_noway_running = None
+        self._last_auto_resume_ts = 0.0
         self._noway_pid_lock = threading.Lock()
         self._cached_noway_pid = None
         self._noway_op_lock = threading.Lock()
@@ -537,6 +563,8 @@ class WeChatBotGUI(FramelessMainWindow):
                 200,
                 lambda msg=err_msg: self._alert_error("配置文件语法异常已自动备份", msg),
             )
+        # 转发守护进程常驻：控制中心启动后自动确保后台守护进程在运行
+        QTimer.singleShot(500, self._auto_ensure_bot_running)
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.MouseButtonPress and isinstance(obj, QWidget):
@@ -627,14 +655,14 @@ class WeChatBotGUI(FramelessMainWindow):
         self.switch_to_route("home")
 
     def _connect_signals(self):
-        # Home page
-        self.homePage.btnStart.clicked.connect(self.start_bot)
+        # Home page（转发守护进程常驻，无「启动转发」按钮）
         self.homePage.btnStop.clicked.connect(self.stop_bot)
         self.homePage.btnRestart.clicked.connect(self.restart_bot)
         self.homePage.btnHideWx.clicked.connect(self.toggle_offscreen_wechat)
         self.homePage.btnShortcut.clicked.connect(self.create_desktop_shortcut)
         self.homePage.btnOpenLog.clicked.connect(self.open_log_file)
         self.homePage.btnClearLog.clicked.connect(self.clear_logs)
+        self.homePage.chkNowayLog.toggled.connect(self._on_log_source_toggled)
 
         # noway service card
         self.homePage.btnStartNoway.clicked.connect(self.start_noway)
@@ -1468,13 +1496,15 @@ class WeChatBotGUI(FramelessMainWindow):
         return all_stopped
 
     def _set_bot_buttons_enabled(self, enabled: bool):
-        self.homePage.btnStart.setEnabled(enabled)
         self.homePage.btnStop.setEnabled(enabled)
         self.homePage.btnRestart.setEnabled(enabled)
 
     def _on_bot_action_finished(self, level: str, title: str, content: str):
         self._bot_action_busy = False
         self._set_bot_buttons_enabled(True)
+        if level == "error":
+            # 自动拉起失败时退避，避免每轮监控重复弹错
+            self._bot_auto_retry_after = time.time() + 30.0
         # 停止守护时微信已从离屏释放回原位，同步切换按钮文案（仅在主线程操作控件）
         if title == "已停止" and "还原回桌面" in (content or ""):
             try:
@@ -1500,20 +1530,55 @@ class WeChatBotGUI(FramelessMainWindow):
                 return path
         return None
 
+    @staticmethod
+    def _norm_win_path(path: str) -> str:
+        r"""规范化 Windows 路径用于前缀比较：去掉 \\?\ 前缀、统一反斜杠与大小写。"""
+        try:
+            t = str(path or "").strip().strip('"')
+            if t.startswith("\\\\?\\"):
+                t = t[4:]
+            t = os.path.normpath(t)
+            return os.path.normcase(t)
+        except Exception:
+            return str(path or "").strip().lower()
+
     def is_target_noway_process(self, proc) -> bool:
-        """仅把 NOWAY_DIR 下启动的 wxwebhook 进程识别为 noway 服务（防误杀其它副本）。"""
+        """仅把 NOWAY_DIR 下启动的 wxwebhook 进程识别为 noway 服务（防误杀其它副本）。
+        进程 exe() 读取失败（权限/僵尸/重启瞬间）时回退查命令行路径，避免漏识别。"""
         try:
             name = (proc.name() or "").lower()
             if name not in ("wxwebhook.exe", "wxwebhook"):
                 return False
-            exe = proc.exe()
-            if not exe:
+            base = self._norm_win_path(NOWAY_DIR).rstrip("\\") + "\\"
+            path = ""
+            try:
+                path = proc.exe() or ""
+            except Exception:
+                path = ""
+            if not path:
+                try:
+                    cmd = proc.cmdline() or []
+                    if cmd:
+                        path = str(cmd[0])
+                except Exception:
+                    path = ""
+            if not path:
                 return False
-            base = os.path.normcase(os.path.normpath(NOWAY_DIR)) + os.sep
-            exe_dir = os.path.normcase(os.path.dirname(os.path.abspath(exe)))
-            return exe_dir.startswith(base)
+            exe_dir = self._norm_win_path(os.path.dirname(os.path.abspath(path)))
+            return (exe_dir + "\\").startswith(base)
         except Exception:
             return False
+
+    @staticmethod
+    def _find_port_owner_pid(port: int) -> int | None:
+        """按监听端口反查占用进程 PID（psutil 不可用时返回 None）。"""
+        try:
+            for c in psutil.net_connections(kind="tcp"):
+                if c.status == psutil.CONN_LISTEN and c.laddr and int(c.laddr.port) == int(port) and c.pid:
+                    return int(c.pid)
+        except Exception:
+            pass
+        return None
 
     def _iter_noway_candidate_pids(self) -> list[int]:
         my_pid = os.getpid()
@@ -1558,11 +1623,24 @@ class WeChatBotGUI(FramelessMainWindow):
                         break
                 except Exception:
                     continue
+        listening = _is_port_listening(NOWAY_PORT)
+        if pid is None and listening:
+            # 扫描没命中（进程刚换 PID/权限读取受限/exe() 失败）但端口有人监听：
+            # 反查端口占用者，确认是 wxwebhook 就认作 noway 运行中，避免 UI 误显示未启动
+            owner = self._find_port_owner_pid(NOWAY_PORT)
+            if owner:
+                try:
+                    p = psutil.Process(owner)
+                    if (p.name() or "").lower() in ("wxwebhook.exe", "wxwebhook"):
+                        pid = owner
+                except Exception:
+                    pass
         with self._noway_pid_lock:
             self._cached_noway_pid = pid
         if pid is None:
-            return False, False, None
-        return True, _is_port_listening(NOWAY_PORT), pid
+            # 只监听到端口但认不出进程时，保守按“未识别到进程”处理（启动流程里另行判断端口占用）
+            return False, listening, None
+        return True, listening, pid
 
     def _kill_noway_processes_locked(self) -> tuple[list[int], list[int]]:
         """终止目标 noway 进程（调用方需持有 _noway_op_lock），返回 (killed, stuck)。"""
@@ -1594,6 +1672,13 @@ class WeChatBotGUI(FramelessMainWindow):
         running, listening, pid = self.noway_status()
         if running and listening:
             return True, f"noway 已在运行 (PID {pid})，监听端口 {NOWAY_PORT}。"
+        if not running and listening:
+            # 端口已被监听但认不出进程（如以其它副本/权限启动）：直接视为在运行，避免再拉起撞端口
+            owner = self._find_port_owner_pid(NOWAY_PORT)
+            owner_txt = f"PID {owner}" if owner else "未知进程"
+            return True, (
+                f"noway 已在运行（端口 {NOWAY_PORT} 已被监听，{owner_txt}），未重复启动。"
+            )
         if running and not listening:
             # 进程在但端口未监听：按 start_all.ps1 口径先清掉残留再重拉
             self._kill_noway_processes_locked()
@@ -1650,8 +1735,24 @@ class WeChatBotGUI(FramelessMainWindow):
         deadline = time.time() + NOWAY_START_TIMEOUT
         while time.time() < deadline:
             if proc.poll() is not None:
-                tail = _read_file_tail(NOWAY_STDERR)
-                hint = f"\n错误输出：\n{tail}" if tail else ""
+                # 新进程刚退但端口已在监听（比如残留旧实例恰好接管/同时被拉起）：按已运行处理
+                if _is_port_listening(NOWAY_PORT, timeout=0.3):
+                    owner = self._find_port_owner_pid(NOWAY_PORT)
+                    if owner:
+                        with self._noway_pid_lock:
+                            self._cached_noway_pid = owner
+                    return True, (
+                        f"noway 已在运行（端口 {NOWAY_PORT} 已监听"
+                        f"{'，PID ' + str(owner) if owner else ''}），新进程退出未影响服务。"
+                    )
+                # 错误信息通常在 stdout（tracing）或 stderr（anyhow Error:），两边都回显
+                tail_err = _read_file_tail(NOWAY_STDERR)
+                tail_out = _read_file_tail(NOWAY_STDOUT)
+                hint = ""
+                if tail_out:
+                    hint += f"\n最近输出：\n{tail_out}"
+                if tail_err:
+                    hint += f"\n错误输出：\n{tail_err}"
                 return False, (
                     f"noway 进程启动后立即退出（返回码 {proc.returncode}）。{hint}"
                 )
@@ -1767,9 +1868,39 @@ class WeChatBotGUI(FramelessMainWindow):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _auto_ensure_bot_running(self):
+        """转发守护进程常驻：控制中心启动后自动拉起（已在运行则不重复启动）。"""
+        if self._bot_user_stopped or self._bot_action_busy:
+            return
+        try:
+            running, _ = self.is_bot_running()
+        except Exception:
+            running = False
+        if not running:
+            self.start_bot()
+        else:
+            # 进程在但微信被最小化（转发暂停）：自动切到离屏空间恢复转发
+            self._try_auto_resume_minimized()
+
+    def _try_auto_resume_minimized(self) -> bool:
+        """转发运行中微信被最小化时，自动移入离屏空间以恢复后台转发（常驻运行）。"""
+        try:
+            hwnd, _ = get_wechat_hwnd(force_refresh=True)
+            if not hwnd or not bool(user32.IsIconic(hwnd)):
+                return False
+            rect = wintypes.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            self._move_wechat_offscreen(hwnd, rect=rect, is_iconic=True)
+            return True
+        except Exception:
+            return False
+
     def start_bot(self):
         if self._bot_action_busy:
             return
+        self._bot_user_stopped = False
+        self._bot_down_ticks = 0
+        self._bot_auto_retry_after = 0.0
         self._bot_action_busy = True
         self._set_bot_buttons_enabled(False)
         self.save_ui_to_config(show_msg=False)
@@ -1827,11 +1958,19 @@ class WeChatBotGUI(FramelessMainWindow):
                 else:
                     if not os.path.exists(BOT_SCRIPT):
                         raise FileNotFoundError(f"未找到后台脚本：{BOT_SCRIPT}")
-                    py_exe = sys.executable
-                    pyw_exe = re.sub(
-                        r"python\.exe$", "pythonw.exe", py_exe, flags=re.IGNORECASE
-                    )
-                    launch_exe = pyw_exe if os.path.exists(pyw_exe) else py_exe
+                    # 直接用 sys.executable 在 uv 托管环境下是基础解释器（非 .venv 入口），
+                    # 新进程缺少 venv site-packages，会在导入 PySide/RapidOCR 时静默退出，
+                    # 被误判成“进程拉起后很快退出”（17:44 实测）。优先使用项目 .venv 的
+                    # pythonw 入口，保证新进程继承完整 venv 依赖；缺失时才退回 sys.executable。
+                    venv_pyw = os.path.join(WORKSPACE_DIR, ".venv", "Scripts", "pythonw.exe")
+                    if os.path.exists(venv_pyw):
+                        launch_exe = venv_pyw
+                    else:
+                        py_exe = sys.executable
+                        pyw_exe = re.sub(
+                            r"python\.exe$", "pythonw.exe", py_exe, flags=re.IGNORECASE
+                        )
+                        launch_exe = pyw_exe if os.path.exists(pyw_exe) else py_exe
                     ret = int(
                         _shell32.ShellExecuteW(
                             None,
@@ -1846,7 +1985,9 @@ class WeChatBotGUI(FramelessMainWindow):
 
                 if ret > 32:
                     alive = False
-                    for _ in range(10):
+                    # Python 冷启动要加载 NumPy/RapidOCR 等重型依赖，实测 2~3 秒才写入 pid 文件；
+                    # 原来只等 1.5 秒会把正常启动误报成“进程拉起后很快退出”（17:44 实测）。
+                    for _ in range(60):  # 最长等待 ~9 秒
                         time.sleep(0.15)
                         running, _ = self.is_bot_running()
                         if running:
@@ -1892,6 +2033,8 @@ class WeChatBotGUI(FramelessMainWindow):
     def stop_bot(self):
         if self._bot_action_busy:
             return
+        self._bot_user_stopped = True
+        self._bot_down_ticks = 0
         self._bot_action_busy = True
         self._set_bot_buttons_enabled(False)
 
@@ -1935,6 +2078,7 @@ class WeChatBotGUI(FramelessMainWindow):
         threading.Thread(target=_worker, daemon=True).start()
 
     def restart_bot(self):
+        self._bot_user_stopped = False
         self.start_bot()
 
     def _move_wechat_offscreen(self, hwnd, rect=None, is_iconic=None):
@@ -2055,8 +2199,84 @@ class WeChatBotGUI(FramelessMainWindow):
         except Exception as e:
             self._alert_error("错误", f"切换离屏状态失败: {e}")
 
+    @staticmethod
+    def _decode_log_raw(raw: bytes) -> tuple[str, int]:
+        """UTF-8 解码一块日志字节；若末尾切在多字节字符中间，回退残缺字节数。
+        返回 (文本, 回退字节数)。"""
+        trim = 0
+        while raw and trim < 3:
+            try:
+                return raw.decode("utf-8"), trim
+            except UnicodeDecodeError as ue:
+                if ue.start >= len(raw) - 3:
+                    cut = len(raw) - ue.start
+                    raw = raw[:ue.start]
+                    if not raw:
+                        return "", trim + cut
+                    trim += cut
+                else:
+                    return raw.decode("utf-8", errors="ignore"), trim
+        if not raw:
+            return "", trim
+        return raw.decode("utf-8", errors="ignore"), trim
+
+    def _on_log_source_toggled(self, checked: bool):
+        """在“转发机器人日志”与“noway 日志”间切换；立即加载对应日志尾部并继续跟随。"""
+        show_noway = bool(checked)
+        path = NOWAY_STDOUT if show_noway else LOG_FILE
+        text = ""
+        with self._log_lock:
+            self._log_source = "noway" if show_noway else "bot"
+            self._log_gen += 1
+            try:
+                size = os.path.getsize(path) if os.path.exists(path) else 0
+            except OSError:
+                size = 0
+            start = max(0, size - MAX_LOG_READ_BYTES)
+            if start > 0:
+                try:
+                    with open(path, "rb") as f:
+                        f.seek(start)
+                        f.readline()  # 跳过被切半的首行，从完整行开始
+                        start = f.tell()
+                except Exception:
+                    pass
+            end_pos = start
+            try:
+                if size > start:
+                    with open(path, "rb") as f:
+                        f.seek(start)
+                        raw = f.read(MAX_LOG_READ_BYTES)
+                        end_pos = f.tell()
+                    text, trim = self._decode_log_raw(raw)
+                    end_pos = max(0, end_pos - trim)
+            except Exception:
+                text = ""
+            if show_noway:
+                self.noway_log_pos = max(start, end_pos)
+                text = _strip_ansi_text(text)
+            else:
+                self.log_pos = max(start, end_pos)
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+        self.homePage.txtLog.clear()
+        if text:
+            txt = self.homePage.txtLog
+            txt.setPlainText(text)
+            if self.homePage.chkAutoScroll.isChecked():
+                txt.moveCursor(QTextCursor.End)
+
     def clear_logs(self):
         try:
+            if getattr(self, "_log_source", "bot") == "noway":
+                # noway 日志文件由 noway 进程持续追加，这里只清空面板并跳到当前文件尾，不改动文件
+                with self._log_lock:
+                    self._log_gen += 1
+                    try:
+                        self.noway_log_pos = os.path.getsize(NOWAY_STDOUT)
+                    except OSError:
+                        self.noway_log_pos = 0
+                self.homePage.txtLog.clear()
+                return
             with self._log_lock:
                 with open(LOG_FILE, "w", encoding="utf-8") as f:
                     f.write("")
@@ -2067,14 +2287,15 @@ class WeChatBotGUI(FramelessMainWindow):
             self._alert_error("清空失败", f"无法清空日志文件（可能正被占用）: {e}")
 
     def open_log_file(self):
-        if not os.path.exists(LOG_FILE):
+        path = NOWAY_STDOUT if getattr(self, "_log_source", "bot") == "noway" else LOG_FILE
+        if not os.path.exists(path):
             self._toast_info("提示", "暂无日志文件。")
             return
         try:
-            os.startfile(LOG_FILE)
+            os.startfile(path)
         except OSError:
             try:
-                subprocess.Popen(["notepad.exe", LOG_FILE])
+                subprocess.Popen(["notepad.exe", path])
             except Exception as e:
                 self._alert_error("错误", f"打开日志文件失败: {e}")
         except Exception as e:
@@ -2232,42 +2453,40 @@ class WeChatBotGUI(FramelessMainWindow):
 
                 new_logs = ""
                 log_gen = self._log_gen
-                if os.path.exists(LOG_FILE):
-                    try:
-                        with self._log_lock:
-                            log_gen = self._log_gen
-                            file_size = os.path.getsize(LOG_FILE)
-                            if file_size < self.log_pos:
-                                self.log_pos = 0
-                            if file_size > self.log_pos:
-                                with open(LOG_FILE, "rb") as f:
-                                    if file_size - self.log_pos > MAX_LOG_READ_BYTES:
+                try:
+                    with self._log_lock:
+                        log_gen = self._log_gen
+                        source = self._log_source
+                        log_path = NOWAY_STDOUT if source == "noway" else LOG_FILE
+                        if os.path.exists(log_path):
+                            file_size = os.path.getsize(log_path)
+                            pos = self.noway_log_pos if source == "noway" else self.log_pos
+                            if file_size < pos:
+                                pos = 0
+                                if source == "noway":
+                                    self.noway_log_pos = 0
+                                else:
+                                    self.log_pos = 0
+                            if file_size > pos:
+                                with open(log_path, "rb") as f:
+                                    if file_size - pos > MAX_LOG_READ_BYTES:
                                         f.seek(file_size - MAX_LOG_READ_BYTES)
                                         f.readline()  # align to next full line boundary
                                     else:
-                                        f.seek(self.log_pos)
+                                        f.seek(pos)
                                     raw = f.read(MAX_LOG_READ_BYTES)
                                     end_pos = f.tell()
-                                # 若 64KB 块切在 UTF-8 多字节字符（中文/Emoji）中间，回退末尾 1~3 个残缺字节
-                                trim = 0
-                                while raw and trim < 3:
-                                    try:
-                                        new_logs = raw.decode("utf-8")
-                                        break
-                                    except UnicodeDecodeError as ue:
-                                        if ue.start >= len(raw) - 3:
-                                            cut = len(raw) - ue.start
-                                            raw = raw[:ue.start]
-                                            trim += cut
-                                        else:
-                                            new_logs = raw.decode("utf-8", errors="ignore")
-                                            break
+                                text, trim = self._decode_log_raw(raw)
+                                new_pos = max(0, end_pos - trim)
+                                if source == "noway":
+                                    self.noway_log_pos = new_pos
+                                    new_logs = _strip_ansi_text(text)
                                 else:
-                                    new_logs = raw.decode("utf-8", errors="ignore")
-                                self.log_pos = max(0, end_pos - trim)
+                                    self.log_pos = new_pos
+                                    new_logs = text
                                 new_logs = new_logs.replace("\r\n", "\n").replace("\r", "\n")
-                    except Exception:
-                        pass
+                except Exception:
+                    pass
 
                 if not self.is_monitoring:
                     break
@@ -2322,6 +2541,21 @@ class WeChatBotGUI(FramelessMainWindow):
             bot_l, bot_d = color_pairs.get(bot_color, (bot_color, bot_color))
             self.homePage.lblBotStatus.setText(bot_text)
             self.homePage.lblBotStatus.setTextColor(bot_l, bot_d)
+
+        # 常驻看护：守护进程非用户主动停止却退出了，自动重新拉起（失败后退避 30s）
+        if (
+            bot_color == "#777777"
+            and bot_text.startswith("⚪ 未启动")
+            and not self._bot_user_stopped
+            and not self._bot_action_busy
+        ):
+            if time.time() >= self._bot_auto_retry_after:
+                self._bot_down_ticks += 1
+                if self._bot_down_ticks >= 2:
+                    self._bot_down_ticks = 0
+                    self.start_bot()
+        else:
+            self._bot_down_ticks = 0
             # 悬停提示按当前状态同步（完整说明在 ToolTip 中，不占用单行卡片空间）
             try:
                 if bot_color == "#777777" and bot_text.startswith("⚪ 未启动"):
@@ -2344,16 +2578,27 @@ class WeChatBotGUI(FramelessMainWindow):
             self.homePage.lblNowayStatus.setText(noway_text)
             self.homePage.lblNowayStatus.setTextColor(noway_l, noway_d)
 
+        # noway 服务：启动后只显示「暂停 noway」，未启动时才显示「启动 noway」
+        nw_running = noway_text.startswith("🟢") or noway_text.startswith("🟡")
+        if nw_running != self._last_noway_running:
+            self._last_noway_running = nw_running
+            self.homePage.btnStartNoway.setVisible(not nw_running)
+            self.homePage.btnStopNoway.setVisible(nw_running)
+
         # 边沿触发：转发运行期间微信刚被最小化时弹一次提示，持续最小化不重复弹窗
         is_paused_iconic = (bot_color == "#c27803")
-        if is_paused_iconic and not self._last_bot_iconic_paused:
-            try:
-                self._toast_warning(
-                    "消息转发已暂停",
-                    "检测到微信在转发运行期间被最小化，还原窗口或点击「隐藏微信至离屏」即可恢复。",
-                )
-            except Exception:
-                pass
+        if is_paused_iconic and not self._bot_action_busy:
+            now = time.time()
+            if now - self._last_auto_resume_ts >= 3.0:
+                self._last_auto_resume_ts = now
+                if self._try_auto_resume_minimized():
+                    try:
+                        self._toast_info(
+                            "已自动恢复转发",
+                            "微信窗口被最小化，已自动移入离屏空间，后台转发继续运行。",
+                        )
+                    except Exception:
+                        pass
         self._last_bot_iconic_paused = is_paused_iconic
 
         if wx_offscreen != self._last_ui_offscreen:

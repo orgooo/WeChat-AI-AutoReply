@@ -98,11 +98,11 @@ class HomePage(QWidget):
 
         self.chkAutoStartNoway = ModernCheckBox("随转发自动启动", noway_card)
         self.chkAutoStartNoway.setToolTip(
-            "勾选后，点击「启动转发」时若 noway 未运行会先自动启动它；\n"
+            "勾选后，转发守护进程启动时若 noway 未运行会先自动启动它；\n"
             "取消勾选则仅在手动点击「启动 noway」时启动。"
         )
         self.btnStartNoway = PushButton("play", "启动 noway", noway_card)
-        self.btnStopNoway = PushButton("pause", "停止 noway", noway_card)
+        self.btnStopNoway = PushButton("pause", "暂停 noway", noway_card)
         noway_lay.addWidget(self.chkAutoStartNoway)
         noway_lay.addWidget(self.btnStartNoway)
         noway_lay.addWidget(self.btnStopNoway)
@@ -114,13 +114,13 @@ class HomePage(QWidget):
         act_lay.setContentsMargins(14, 12, 14, 12)
         act_lay.setSpacing(8)
 
-        self.btnStart = PrimaryPushButton("play", "启动转发", action_card)
-        self.btnStop = PushButton("pause", "停止", action_card)
+        # 转发守护进程常驻运行（控制中心启动即自动拉起），不再提供「启动转发」按钮；
+        # 运行中只保留「停止 / 重启」操作。
+        self.btnStop = PrimaryPushButton("pause", "停止", action_card)
         self.btnRestart = PushButton("sync", "重启", action_card)
         self.btnHideWx = PushButton("hide", "隐藏微信至离屏", action_card)
         self.btnShortcut = PushButton("pin", "生成桌面快捷方式", action_card)
 
-        act_lay.addWidget(self.btnStart)
         act_lay.addWidget(self.btnStop)
         act_lay.addWidget(self.btnRestart)
         act_lay.addWidget(self.btnHideWx)
@@ -140,16 +140,22 @@ class HomePage(QWidget):
         log_title_box.setSpacing(2)
         log_title_box.addWidget(StrongBodyLabel("实时运行日志", log_card))
         log_title_box.addWidget(
-            CaptionLabel("实时记录未读红点捕获、好友消息与转发详情", log_card)
+            CaptionLabel("实时记录未读红点捕获、好友消息与转发详情（可勾选查看 noway 日志）", log_card)
         )
         log_top.addLayout(log_title_box)
         log_top.addStretch(1)
 
+        self.chkNowayLog = ModernCheckBox("查看 noway 日志", log_card)
+        self.chkNowayLog.setToolTip(
+            "勾选后下方切换为 noway 服务实时日志（logs/local_stdout.txt，自动去 ANSI 颜色）；\n"
+            "取消勾选回到微信转发机器人日志。"
+        )
         self.chkAutoScroll = ModernCheckBox("自动滚动", log_card)
         self.chkAutoScroll.setChecked(True)
         self.btnOpenLog = PushButton("document", "打开日志文件", log_card)
         self.btnClearLog = PushButton("delete", "清空日志", log_card)
 
+        log_top.addWidget(self.chkNowayLog)
         log_top.addWidget(self.chkAutoScroll)
         log_top.addWidget(self.btnOpenLog)
         log_top.addWidget(self.btnClearLog)
