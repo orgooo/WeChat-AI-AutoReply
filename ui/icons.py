@@ -258,6 +258,17 @@ def _draw_icon(painter: QPainter, name: str, color: QColor) -> None:
         path.lineTo(19.6, 16.0)
         painter.drawPath(path)
 
+    elif name == "server":
+        # Stacked server rack: two rounded units with status dot + slot line
+        painter.drawRoundedRect(QRectF(4.2, 4.6, 15.6, 6.2), 1.6, 1.6)
+        painter.drawRoundedRect(QRectF(4.2, 13.2, 15.6, 6.2), 1.6, 1.6)
+        painter.setBrush(color)
+        painter.drawEllipse(QPointF(7.5, 7.7), 0.85, 0.85)
+        painter.drawEllipse(QPointF(7.5, 16.3), 0.85, 0.85)
+        painter.setBrush(Qt.NoBrush)
+        painter.drawLine(QPointF(10.8, 7.7), QPointF(16.6, 7.7))
+        painter.drawLine(QPointF(10.8, 16.3), QPointF(16.6, 16.3))
+
     elif name in ("cancel", "close"):
         painter.drawLine(QPointF(6.8, 6.8), QPointF(17.2, 17.2))
         painter.drawLine(QPointF(17.2, 6.8), QPointF(6.8, 17.2))

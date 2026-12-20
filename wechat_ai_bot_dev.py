@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import io
 import ctypes
+import struct
 import queue
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -96,6 +97,11 @@ user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
 user32.SwitchToThisWindow.restype = None
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.PostMessageW.restype = wintypes.BOOL
+user32.SendMessageTimeoutW.argtypes = [
+    wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+    wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
+]
+user32.SendMessageTimeoutW.restype = ctypes.c_size_t
 user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
 user32.keybd_event.restype = None
 user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
@@ -1314,34 +1320,101 @@ def restore_user_foreground(orig_hwnd, wx_hwnd):
     except Exception:
         return False
 
+def _send_msg_sync(hwnd, msg, wparam, lparam, timeout_ms=200):
+    """同步投递任意窗口消息（SendMessageTimeout）：返回时目标线程已处理完该消息。"""
+    try:
+        out = ctypes.c_size_t(0)
+        SMTO_ABORTIFHUNG = 0x0002
+        rc = user32.SendMessageTimeoutW(
+            hwnd, int(msg), int(wparam), int(lparam),
+            SMTO_ABORTIFHUNG, int(timeout_ms), ctypes.byref(out),
+        )
+        return bool(rc)
+    except Exception:
+        return False
+
+
 def post_click_client_point(hwnd, client_x, client_y):
-    """
-    通过 Win32 消息向微信窗口直接发送局部点击消息，
-    绝对不调用 SetCursorPos，物理鼠标 1 个像素都不会动！
+    """向微信窗口投递局部点击消息，绝对不调用 SetCursorPos，物理鼠标 1 个像素都不会动！
+
+    2026-12-20 加固：改用同步 SendMessageTimeout 投递 WM_MOUSEMOVE/LBUTTONDOWN/
+    LBUTTONUP（原来全是 PostMessage 异步排队，后续同步按键可能抢在点击之前被处理，
+    导致输入框还没聚焦、粘贴没生效）。同步超时/失败时降级回 PostMessage 不丢点击。
     """
     try:
         lParam = (int(client_y) << 16) | (int(client_x) & 0xFFFF)
-        user32.PostMessageW(hwnd, 0x0200, 0x0000, lParam) # WM_MOUSEMOVE 先更新 Qt 内部悬停控件
+        _send_msg_sync(hwnd, 0x0200, 0x0000, lParam, timeout_ms=200)  # WM_MOUSEMOVE
         time.sleep(0.01)
-        user32.PostMessageW(hwnd, 0x0201, 0x0001, lParam) # WM_LBUTTONDOWN
-        time.sleep(0.02)
-        user32.PostMessageW(hwnd, 0x0202, 0x0000, lParam) # WM_LBUTTONUP
+        if not _send_msg_sync(hwnd, 0x0201, 0x0001, lParam, timeout_ms=200):  # WM_LBUTTONDOWN
+            user32.PostMessageW(hwnd, 0x0201, 0x0001, lParam)
+            time.sleep(0.02)
+        if not _send_msg_sync(hwnd, 0x0202, 0x0000, lParam, timeout_ms=200):  # WM_LBUTTONUP
+            user32.PostMessageW(hwnd, 0x0202, 0x0000, lParam)
         time.sleep(0.03)
     except Exception:
         pass
 
 def _post_key_message(hwnd, vk, hold=0.025, settle=0.02):
-    """向指定窗口消息队列投递一次按键，不进入物理键盘队列、不依赖前台焦点。"""
+    """向指定窗口投递一次按键，不进入物理键盘队列、不依赖前台焦点。
+
+    使用 SendMessageTimeout 同步投递（而非 PostMessage 异步排队）：返回时目标线程
+    已处理完该按键，避免 Enter/退格与后续恢复焦点、下一轮粘贴发生竞态（Enter 延迟
+    处理会导致验收误判残留、触发重发风险）。
+    """
     try:
         scan = user32.MapVirtualKeyW(int(vk), 0) & 0xFF
         down_lp = 1 | (scan << 16)
         up_lp = down_lp | (1 << 30) | (1 << 31)
-        ok_down = bool(user32.PostMessageW(hwnd, 0x0100, int(vk), down_lp))
+        ok_down = _send_key_sync(hwnd, 0x0100, int(vk), down_lp)
         time.sleep(hold)
-        ok_up = bool(user32.PostMessageW(hwnd, 0x0101, int(vk), up_lp))
+        ok_up = _send_key_sync(hwnd, 0x0101, int(vk), up_lp)
         if settle > 0:
             time.sleep(settle)
         return ok_down and ok_up
+    except Exception:
+        return False
+
+
+def clear_input_box_background(hwnd):
+    """后台清空输入框残留文字（Ctrl+A 全选 → Backspace 删除，全部同步投递）。"""
+    try:
+        if not _post_ctrl_key_message(hwnd, 0x41, hold=0.03, settle=0.10):  # Ctrl+A
+            return False
+        if not _post_key_message(hwnd, 0x08, hold=0.02, settle=0.05):  # Backspace
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def clear_input_box_foreground():
+    """前台清空输入框残留文字（真实 Ctrl+A → Backspace）。"""
+    try:
+        user32.keybd_event(0x11, 0, 0, 0)
+        user32.keybd_event(0x41, 0, 0, 0)
+        time.sleep(0.01)
+        user32.keybd_event(0x41, 0, 0x0002, 0)
+        user32.keybd_event(0x11, 0, 0x0002, 0)
+        time.sleep(0.02)
+        user32.keybd_event(0x08, 0, 0, 0)
+        time.sleep(0.01)
+        user32.keybd_event(0x08, 0, 0x0002, 0)
+        time.sleep(0.04)
+        return True
+    except Exception:
+        return False
+
+def _send_key_sync(hwnd, msg, vk, lparam, timeout_ms=400):
+    """同步投递键消息：SendMessageTimeout 返回时目标线程已处理完该消息，
+    保证微信 Qt 读取键盘状态时 Ctrl 仍处于按下态（PostMessage 异步处理会丢修饰键）。"""
+    try:
+        out = ctypes.c_size_t(0)
+        SMTO_ABORTIFHUNG = 0x0002
+        rc = user32.SendMessageTimeoutW(
+            hwnd, int(msg), int(vk), int(lparam),
+            SMTO_ABORTIFHUNG, int(timeout_ms), ctypes.byref(out),
+        )
+        return bool(rc)
     except Exception:
         return False
 
@@ -1349,7 +1422,9 @@ def _post_ctrl_key_message(hwnd, vk, hold=0.04, settle=0.16):
     """后台投递 Ctrl+<vk>：不激活微信、不调用 keybd_event / 物理键盘。
 
     短暂把本线程附加到微信 UI 线程的输入队列，仅在该队列里设置 Ctrl 按下状态，
-    再向微信窗口 PostMessage 键消息；微信 Qt 处理按键时会读取到 Ctrl 状态，
+    再**同步**向微信窗口投递键消息（SendMessageTimeout，处理完才返回）；微信 Qt
+    处理按键时一定能读到 Ctrl 按下，避免 PostMessage 异步延迟导致 Ctrl 状态被
+    提前还原、V 被当普通字符键入（就是消息里莫名发个 v 的根因）。
     随后立即还原键盘状态并解绑，用户前台窗口和物理键盘全程不受影响。
     """
     wx_thread = 0
@@ -1378,10 +1453,11 @@ def _post_ctrl_key_message(hwnd, vk, hold=0.04, settle=0.16):
         scan = user32.MapVirtualKeyW(int(vk), 0) & 0xFF
         down_lp = 1 | (scan << 16)
         up_lp = down_lp | (1 << 30) | (1 << 31)
-        ok_down = bool(user32.PostMessageW(hwnd, 0x0100, int(vk), down_lp))
+        ok_down = _send_key_sync(hwnd, 0x0100, int(vk), down_lp)
         time.sleep(hold)
-        ok_up = bool(user32.PostMessageW(hwnd, 0x0101, int(vk), up_lp))
-        time.sleep(settle)
+        ok_up = _send_key_sync(hwnd, 0x0101, int(vk), up_lp)
+        if settle > 0:
+            time.sleep(settle)
         return ok_down and ok_up
     except Exception:
         return False
@@ -2154,8 +2230,10 @@ NOWAY_REPLY_LISTEN = ("127.0.0.1", 18081)
 NOWAY_REPLY_PATH = "/noway/reply"
 # noway 推送回来的执行结果（HTTP 线程入队，主循环发给微信）
 NOWAY_REPLY_QUEUE = queue.Queue()
-# 已转发、还没收到结果的命令数：只有 > 0 时才把推送回发微信，
+# 已转发、还没收到结果的「命令」数：只有 > 0 时才把命令回执回发微信，
 # 避免把启动通知/定时告警也转发给好友。at = 最近一次转发时刻（超时自动作废）。
+# 接管会话流（noway 报文带 push=true：移交摘要/对方消息/我方回显/离开留痕）
+# 不受此计数约束（无条件回发），也不消耗它。
 NOWAY_AWAITING = {"n": 0, "at": 0.0}
 # 最近一次转发的好友名（回发目标）
 NOWAY_LAST_TARGET = {"name": ""}
@@ -2280,10 +2358,10 @@ def process_db_incoming(cfg, hwnd, rect, layout):
     # 多次回发由后续扫描通过 drain_noway_replies 逐条送出。
     if forwarded_any and time.time() >= _NOWAY_REPLY_NEXT_TRY[0]:
         try:
-            reply_text = NOWAY_REPLY_QUEUE.get(timeout=2.0)
+            reply_item = NOWAY_REPLY_QUEUE.get(timeout=2.0)
         except queue.Empty:
-            reply_text = None
-        if reply_text is not None and _send_noway_reply(reply_text, hwnd, rect, layout):
+            reply_item = None
+        if reply_item is not None and _send_noway_reply(reply_item, hwnd, rect, layout):
             return True
     return False
 
@@ -2324,7 +2402,14 @@ def forward_message_to_webhook(cfg, sender, text, image_count=0):
 
 
 class _NowayReplyHandler(BaseHTTPRequestHandler):
-    """noway 回调：POST /noway/reply，body {"text": "..."}。"""
+    """noway 回调：POST /noway/reply。
+
+    文本：{"text": "...", "push": bool}；图片：{"image_path": "D:\\...\\shot.png", "url": ..., "width": .., "height": ..,
+    "delete_after_send": true, "push": bool}（noway 截图/聊天图片只落盘不上 OSS，图片回发必须带本机文件路径供
+    剪贴板读取；只有截图目录里的图才带 delete_after_send=true，成功发出后由后台删除）。
+    push=true = 接管会话流（移交摘要/对方消息/我方回显/离开留痕），无条件回发微信；
+    push=false = 命令回执，仅在机器人等待命令结果时回发。
+    """
 
     def do_POST(self):
         if self.path.split("?")[0] != NOWAY_REPLY_PATH:
@@ -2332,14 +2417,28 @@ class _NowayReplyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         n = int(self.headers.get("Content-Length") or 0)
-        text = ""
+        item = None
         try:
             data = json.loads(self.rfile.read(n) or b"{}")
             text = str(data.get("text") or "").strip()
+            image_path = str(data.get("image_path") or "").strip()
+            delete_after_send = bool(data.get("delete_after_send"))
+            push = bool(data.get("push"))
+            if image_path:
+                item = {
+                    "type": "image",
+                    "image_path": image_path,
+                    "text": text,
+                    "delete_after_send": delete_after_send,
+                    "push": push,
+                }
+                log(f"🤖 [Noway] 收到图片回发回调: {image_path}（发后删除={delete_after_send}，接管流={push}）")
+            elif text:
+                item = {"type": "text", "text": text, "push": push}
         except Exception:
-            text = ""
-        if text:
-            NOWAY_REPLY_QUEUE.put(text)
+            item = None
+        if item is not None:
+            NOWAY_REPLY_QUEUE.put(item)
         body = b'{"ok": true}'
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -2367,45 +2466,129 @@ def start_noway_reply_listener():
     log(f"🤖 [Noway] 回调监听已启动：http://{host}:{port}{NOWAY_REPLY_PATH}")
 
 
-def _send_noway_reply(text, hwnd, rect, layout):
-    """把一条 noway 结果回发微信（只在有等待中的命令时）。
+def _noway_push_target():
+    """接管会话流（push=true）的回发目标。
 
-    返回 True 表示真的发了消息。
+    接管流不是命令回执，不依赖 NOWAY_AWAITING；目标优先最近一次好友，
+    缺失时（机器人刚重启、还没收到任何入站）回落白名单好友。
     """
-    # 60s 内没等到结果就作废，防止把之后无关的推送（启动通知等）当成命令答复
-    if NOWAY_AWAITING["n"] > 0 and time.time() - NOWAY_AWAITING["at"] > 60:
-        NOWAY_AWAITING["n"] = 0
-    if NOWAY_AWAITING["n"] <= 0:
-        # 非命令答复（启动通知/定时告警），不回发微信
+    name = str(NOWAY_LAST_TARGET.get("name") or "").strip()
+    if name:
+        return name
+    try:
+        cfg = load_config()
+        wl = [str(w).strip() for w in (cfg.get("whitelist") or []) if str(w).strip()]
+        if wl:
+            return wl[0]
+    except Exception:
+        pass
+    return ""
+
+
+def _send_noway_reply(item, hwnd, rect, layout):
+    """把一条 noway 回发结果发给微信。
+
+    item 为队列条目：文本 `{"type": "text", "text": ..., "push": bool}` 或图片
+    `{"type": "image", "image_path": ..., "delete_after_send": bool, "push": bool}`
+    （兼容旧版纯字符串 = 文本）。
+
+    - `push=true`（接管会话流：移交摘要/对方消息/我方回显/离开留痕）：
+      无条件回发（目标见 `_noway_push_target`），**不消耗** NOWAY_AWAITING；
+    - `push=false`（命令回执）：仅在有等待中的命令时回发，发完消耗计数。
+    发图成功且 delete_after_send=true 时删除本地截图；发送失败重新入队。
+    返回 True 表示真的发了消息；None 表示发送失败已重新入队（调用方退避后重试）；
+    False 表示本条无需发送/已丢弃（调用方继续处理队列里的下一条）。
+    """
+    if isinstance(item, dict):
+        image_path = str(item.get("image_path") or "").strip()
+        text = str(item.get("text") or "").strip()
+        # 仅截图目录里的照片（noway 标记）发送成功后删除；聊天图片/旧报文一律不删
+        delete_after_send = bool(item.get("delete_after_send"))
+        is_push = bool(item.get("push"))
+    else:
+        image_path = ""
+        text = str(item or "").strip()
+        delete_after_send = False
+        is_push = False
+    is_image = bool(image_path)
+    if not is_image and not text:
         return False
-    target = NOWAY_LAST_TARGET["name"]
-    if not target:
+    if is_push:
+        # 接管会话流：不看也不扣等待计数（命令回执与接管流可交错到达）
+        target = _noway_push_target()
+        if not target:
+            log(f"⚠️ [Noway] 接管会话流回发失败：没有可用目标，已丢弃: {(text[:60] if text else image_path)}")
+            return False
+    else:
+        # 60s 内没等到结果就作废，防止把之后无关的推送（启动通知等）当成命令答复
+        if NOWAY_AWAITING["n"] > 0 and time.time() - NOWAY_AWAITING["at"] > 60:
+            NOWAY_AWAITING["n"] = 0
+        if NOWAY_AWAITING["n"] <= 0:
+            # 非命令答复（启动通知/定时告警），不回发微信
+            return False
+        target = NOWAY_LAST_TARGET["name"]
+        if not target:
+            return False
+    if is_image and not os.path.isfile(image_path):
+        # 本机文件缺失，重试也不会出现：消费掉该条（命令回执释放等待计数），避免空转阻塞后续回复
+        if not is_push:
+            NOWAY_AWAITING["n"] = max(0, NOWAY_AWAITING["n"] - 1)
+        log(f"⚠️ [Noway] 照片回发失败：本机文件不存在 {image_path}（已放弃该条）")
         return False
-    log(f"🤖 [Noway] 收到执行结果，回发【{target}】: {text[:80]}")
+    kind_label = "接管会话流" if is_push else "执行结果"
+    if is_image:
+        log(f"🤖 [Noway] 收到{kind_label}，回发【{target}】照片: {image_path}")
+    else:
+        log(f"🤖 [Noway] 收到{kind_label}，回发【{target}】: {text[:80]}")
     # 发送前先记下数据库游标；发送成功后用它核对实际入库的发出内容（抓只发出 v / 根本没发出）
-    since_cursor = _db_capture_outgoing_cursor(target)
+    # 图片回发不走读库文本核对（期望文本为空，receiver.expect_outgoing 直接忽略）
+    since_cursor = _db_capture_outgoing_cursor(target) if not is_image else None
     ok = False
     try:
-        ok = bool(send_reply_instant(hwnd, rect, layout, target, text))
+        if is_image:
+            ok = bool(send_reply_instant(hwnd, rect, layout, target, "", image_path=image_path))
+        else:
+            ok = bool(send_reply_instant(hwnd, rect, layout, target, text))
     except Exception as e:
         log(f"⚠️ [Noway] 回发微信异常: {e}")
-    if ok:
+    if ok and not is_image:
         _db_expect_outgoing(target, text, since_cursor)
     if not ok:
-        # 发送失败（剪贴板被占用/后台粘贴未生效等）：保留等待计数并重新入队，
-        # 下一轮扫描重试；60s 超时后自动作废，避免丢回复。
+        # 发送失败（剪贴板被占用/后台粘贴未生效等）：有限次重新入队重试；
+        # 超过上限放弃并告警（图片场景尤其重要：验收无法确认时反复重发可能导致重复发图）。
+        retries = int(item.get("_retries", 0)) if isinstance(item, dict) else 0
+        if retries >= 2:
+            if not is_push:
+                NOWAY_AWAITING["n"] = max(0, NOWAY_AWAITING["n"] - 1)
+            if is_image:
+                log(f"❌ [Noway] 照片回发重试 {retries} 次仍失败，已放弃（文件保留: {image_path}），请检查微信窗口状态")
+            else:
+                log(f"❌ [Noway] 回发重试 {retries} 次仍失败，已放弃该条文本: {text[:60]}")
+            return False
+        nxt = dict(item) if isinstance(item, dict) else {"type": "text", "text": text}
+        nxt["_retries"] = retries + 1
         try:
-            NOWAY_REPLY_QUEUE.put(text)
+            NOWAY_REPLY_QUEUE.put(nxt)
         except Exception:
             pass
         _NOWAY_REPLY_NEXT_TRY[0] = time.time() + 0.4
-        return False
-    NOWAY_AWAITING["n"] -= 1
+        return None
+    if not is_push:
+        NOWAY_AWAITING["n"] = max(0, NOWAY_AWAITING["n"] - 1)
+    # 截图照片：确认微信已发出成功后才删本地文件；发送失败在上面已重新入队，绝不提前删
+    if is_image and delete_after_send:
+        try:
+            os.remove(image_path)
+            log(f"🧹 [Noway] 照片已发送成功，删除本地截图: {image_path}")
+        except FileNotFoundError:
+            log(f"⚠️ [Noway] 照片已发送成功，但本地截图已不存在: {image_path}")
+        except OSError as e:
+            log(f"⚠️ [Noway] 照片已发送成功，但删除本地截图失败: {image_path} ({e})")
     return True
 
 
 def drain_noway_replies(hwnd, rect, layout):
-    """把 noway 推送的执行结果发给微信好友（每次最多发一条）。
+    """把 noway 推送的执行结果（文本或照片）发给微信好友（每次最多发一条）。
 
     返回 True 表示发了消息，调用方应重置缓存并结束本轮扫描
     （发送会改动聊天窗口像素）。
@@ -2414,14 +2597,17 @@ def drain_noway_replies(hwnd, rect, layout):
         return False
     while True:
         try:
-            text = NOWAY_REPLY_QUEUE.get_nowait()
+            item = NOWAY_REPLY_QUEUE.get_nowait()
         except queue.Empty:
             return False
-        if _send_noway_reply(text, hwnd, rect, layout):
+        res = _send_noway_reply(item, hwnd, rect, layout)
+        if res:
             return True
-        # 回发失败已重新入队并设置退避：先结束本轮，避免同轮死循环
-        _NOWAY_REPLY_NEXT_TRY[0] = max(_NOWAY_REPLY_NEXT_TRY[0], time.time() + 0.4)
-        return False
+        if res is None:
+            # 发送失败已重新入队并设置退避：先结束本轮，避免同轮死循环
+            _NOWAY_REPLY_NEXT_TRY[0] = max(_NOWAY_REPLY_NEXT_TRY[0], time.time() + 0.4)
+            return False
+        # False = 本条无需发送/已丢弃（如非等待中的命令回执）：继续看队列里下一条
 
 def count_green_bubble_metrics(img, layout):
     """
@@ -2565,20 +2751,20 @@ def input_box_has_text(img, layout):
         return False
 
 def _compact_for_content_check(text):
-    """内容核验用归一化：去空白与标点、转小写，只保留文字/数字做稳健比对。"""
-    s = str(text or "").lower()
-    return re.sub(r"[\s，。！？；：、,.!?;:'\"“”‘’（）()\[\]【】<>《》\-—_~·]+", "", s)
+    """内容核验用归一化：只保留文字/数字（含中文），去空白、标点、emoji 等一切符号。
 
-
-def input_box_content_ok(img, layout, expected_text):
-    """确认输入框里待发文字确实是预期回复，防止后台 Ctrl+V 丢修饰键只键入字面量 'v'。
-
-    保守策略：输入框 OCR 读不到/置信度不足/无法判定时放行（沿用原有发送流程）；
-    只有明确读到文字且与预期回复首行对不上（如只读到单个 'v'）才返回 False，
-    调用方应中止本次粘贴并切前台兜底（前台会先清空输入框再重粘）。
+    emoji 必须剔除：OCR 读不出 emoji 原字，常读成 @ / v / 方框等乱码。若把 emoji
+    留在预期串里，「三   🌚🌚」这类表情消息会永远核对不符 → 后台/前台各重试 2 次
+    后放弃、重新入队，表现就是表情消息刷屏几十次却一条都发不到微信（2026-12-20 报障）。
+    剔除后预期「三🌚🌚」→「三」、OCR「三@@」→「三」，可正确判定一致；而真正的
+    事故（Ctrl+V 丢修饰键只键入字面量 v）仍会被抓出（v ≠ 三），不放宽安全口径。
     """
-    if img is None or not expected_text:
-        return True
+    s = str(text or "").lower()
+    return "".join(ch for ch in s if ch.isalnum())
+
+
+def _ocr_input_box_text(img, layout, min_conf=0.55):
+    """裁剪输入框区域并 OCR，返回归一化文本；ROI 无效返回 None（无法判定）。"""
     try:
         W, H = img.size
         chat_start_x = int(layout.get("chat_start_x", 320))
@@ -2588,7 +2774,7 @@ def input_box_content_ok(img, layout, expected_text):
         y1 = max(0, H - input_h + 8)
         y2 = min(H, max(y1 + 1, H - input_h + int(input_h * 0.45)))
         if x2 - x1 < 20 or y2 - y1 < 10:
-            return True
+            return None
         roi = img.crop((x1, y1, x2, y2))
         roi = roi.resize((roi.width * 2, roi.height * 2), Image.Resampling.LANCZOS)
         got_parts = []
@@ -2598,28 +2784,260 @@ def input_box_content_ok(img, layout, expected_text):
                 sc = float(item[2])
             except Exception:
                 continue
-            if t and sc >= 0.55:
+            if t and sc >= min_conf:
                 got_parts.append(t)
-        got = _compact_for_content_check("".join(got_parts))
-        if not got:
-            return True
+        return _compact_for_content_check("".join(got_parts))
+    except Exception:
+        return None
+
+
+def input_box_content_ok(img, layout, expected_text, strict_unreadable=True):
+    """确认输入框里待发文字确实是预期回复，防止后台 Ctrl+V 丢修饰键只键入字面量 'v'。
+
+    判定顺序：
+    1) 输入框无墨迹（空白）→ True，粘贴是否生效交给调用方的 staged_ok 判定；
+    2) 高置信 OCR 读到的文字匹配预期 → True；
+    3) 框里有墨迹但高置信 OCR 什么都没读到 → 降阈值再读；仍读不出时：
+       - 后台通道 strict_unreadable=True → False，转前台复核（绝不把无法确认的字符发出去）；
+       - 前台通道 strict_unreadable=False → True（真实 keybd_event 不存在丢修饰键问题，
+         读不出多为 OCR 对小字号/生僻字符失灵，避免正常消息反复失败、无限重试）；
+    4) 整框只读到一个 ASCII 字母（典型丢修饰键残留的 'v'）→ False，不当作 OCR 容错放行
+       （预期本身以该字母开头时除外，如回复「v我50」只读到前缀 v 属正常）。
+    返回 False 时调用方会中止本次发送并切前台（前台会先清空残留再重粘）。
+    """
+    if img is None or not expected_text:
+        return True
+    try:
         exp_first = re.split(r"[\r\n]+", str(expected_text).strip())[0]
         exp = _compact_for_content_check(exp_first)
         if not exp:
+            return True  # 纯符号/表情消息 OCR 无法核对，沿用放行
+
+        got = _ocr_input_box_text(img, layout, min_conf=0.55)
+        if got is None:
+            return True  # ROI 尺寸不足等无法判定场景
+
+        if not got:
+            if not input_box_has_text(img, layout):
+                return True  # 输入框确实是空的，不是粘贴成了错字
+            got = _ocr_input_box_text(img, layout, min_conf=0.25) or ""
+            if not got:
+                if not strict_unreadable:
+                    return True
+                log(f"⚠️ [输入框内容核对不符] 输入框有文字但 OCR 无法识别（疑似粘贴异常），预期「{exp_first[:30]}」")
+                return False
+
+        # 整框只剩单个 ASCII 字母：典型的 Ctrl+V 丢修饰键残留（如只键入了 v）
+        if len(got) == 1 and got.isascii() and got.isalpha() and len(exp) > 1 and not exp.startswith(got):
+            log(f"⚠️ [输入框内容核对不符] 输入框只剩单个字符「{got}」（疑似 Ctrl 修饰丢失），预期「{exp_first[:30]}」")
+            return False
+
+        # 单字符读到预期首字符（如预期「v我50」只读到 v）：前台宽松放行；后台仍拒收转前台复核
+        if len(got) == 1 and exp.startswith(got) and got != exp:
+            if not strict_unreadable:
+                return True
+            log(f"⚠️ [输入框内容核对不符] 输入框只读到首字符「{got}」，后台不确认完整内容，转前台复核，预期「{exp_first[:30]}」")
+            return False
+
+        # 2026-12-20 收紧容错：原 `exp in got` / 半数匹配会接受「预期内容 + 多出的残留字符」
+        # （如残留 v + 预期），现限制多出字符数量，并对纯文字消息的后台通道直接拒收 ASCII 字母残留。
+        # 仅对含 emoji 的消息放宽：OCR 常把表情误读成 v/@ 等字母，避免表情消息反复失败刷屏。
+        def _is_emoji_like(ch):
+            o = ord(ch)
+            return o >= 0x1F000 or 0x2600 <= o <= 0x27BF
+
+        has_symbol = any(_is_emoji_like(ch) for ch in exp_first)
+        extra_allow = (max(4, int(len(exp) * 0.5)) if has_symbol else (1 if strict_unreadable else 2))
+
+        if got == exp:
             return True
-        if got in exp or exp in got:
+
+        if got in exp:
+            # OCR 只读到部分内容：要求至少读到一半字符，避免读出一两个字就放行
+            if len(got) >= max(2, int(len(exp) * 0.5)):
+                return True
+
+        if exp in got and len(got) - len(exp) <= extra_allow:
+            if (not has_symbol) and strict_unreadable:
+                extra_txt = got.replace(exp, "", 1)
+                if extra_txt and extra_txt.isascii() and extra_txt.isalpha():
+                    log(f"⚠️ [输入框内容核对不符] 输入框内容多出字母「{extra_txt[:10]}」（疑似残留/丢修饰键），预期「{exp_first[:30]}」，实际「{got[:30]}」")
+                    return False
             return True
+
         head = exp[:min(2, len(exp))]
-        if head and got.startswith(head):
+        if (head and got.startswith(head)
+                and len(got) >= max(len(head), int(len(exp) * 0.5))
+                and len(got) <= len(exp) + extra_allow):
             return True
-        # 容忍 OCR 个别错字：读到的文字至少一半能在预期首行里找到
+
+        # 容忍 OCR 个别错字，但要求命中字符至少占预期的 1/2 且长度不超过上限
         common = sum((Counter(got) & Counter(exp)).values())
-        if common * 2 >= len(got):
+        if (common * 2 >= len(got) and common >= int(len(exp) * 0.5)
+                and len(got) <= len(exp) + extra_allow):
             return True
+
         log(f"⚠️ [输入框内容核对不符] 预期「{exp_first[:30]}」，实际读到「{got[:30]}」")
         return False
     except Exception:
         return True
+
+
+CF_UNICODETEXT = 13
+CF_DIB = 8
+CF_HDROP = 15
+
+
+def _init_clipboard_win32():
+    """统一声明剪贴板相关 Win32 原型（幂等，供快照/还原/写图共用）。"""
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.CloseClipboard.restype = wintypes.BOOL
+    user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.restype = ctypes.c_void_p
+    kernel32.GlobalSize.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalSize.restype = ctypes.c_size_t
+
+
+def snapshot_clipboard(retries=10, delay=0.03):
+    """发送前完整快照用户剪贴板：文本 / 图片(CF_DIB) / 复制文件(CF_HDROP)。
+
+    原实现只用 pyperclip 取文本，快照不到图片/文件；发送后剪贴板被回复内容覆盖，
+    用户原复制的图片或文件列表就永久丢失。返回 dict 或 None（获取失败）。
+    """
+    try:
+        _init_clipboard_win32()
+    except Exception:
+        pass
+    for i in range(retries):
+        opened = False
+        try:
+            if not user32.OpenClipboard(None):
+                raise RuntimeError("clipboard busy")
+            opened = True
+            if user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+                h = user32.GetClipboardData(CF_UNICODETEXT)
+                if h:
+                    ptr = kernel32.GlobalLock(h)
+                    if ptr:
+                        try:
+                            text = ctypes.wstring_at(ptr)
+                        finally:
+                            kernel32.GlobalUnlock(h)
+                        return {"kind": "text", "text": text}
+            if user32.IsClipboardFormatAvailable(CF_HDROP):
+                h = user32.GetClipboardData(CF_HDROP)
+                if h:
+                    total = int(kernel32.GlobalSize(h))
+                    ptr = kernel32.GlobalLock(h)
+                    if ptr and total > 0:
+                        try:
+                            head = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_uint32))
+                            offset = int(head[0]) or 20
+                            # 必须按 GlobalSize 读定长字节：string_at 无长度时遇 UTF-16 的 \x00 会截断
+                            raw = ctypes.string_at(ctypes.c_void_p(int(ptr) + offset), max(0, total - offset))
+                        finally:
+                            kernel32.GlobalUnlock(h)
+                        txt = raw.decode("utf-16-le", errors="ignore")
+                        files = [p for p in txt.split("\x00") if p]
+                        if files:
+                            return {"kind": "files", "files": files}
+            if user32.IsClipboardFormatAvailable(CF_DIB):
+                h = user32.GetClipboardData(CF_DIB)
+                if h:
+                    size = int(kernel32.GlobalSize(h))
+                    ptr = kernel32.GlobalLock(h)
+                    if ptr and size > 0:
+                        try:
+                            data = ctypes.string_at(ptr, size)
+                        finally:
+                            kernel32.GlobalUnlock(h)
+                        if data:
+                            return {"kind": "dib", "data": data}
+            return {"kind": "empty"}
+        except Exception:
+            if i < retries - 1:
+                time.sleep(delay)
+        finally:
+            if opened:
+                try:
+                    user32.CloseClipboard()
+                except Exception:
+                    pass
+    return None
+
+
+def _write_clipboard_blob(fmt, data, retries=6, delay=0.03):
+    """把一段 HGLOBAL 字节写回剪贴板指定格式（CF_DIB / CF_HDROP）。"""
+    _init_clipboard_win32()
+    for i in range(retries):
+        opened = False
+        h = None
+        try:
+            if not user32.OpenClipboard(None):
+                raise RuntimeError("clipboard busy")
+            opened = True
+            user32.EmptyClipboard()
+            h = kernel32.GlobalAlloc(0x0042, len(data))  # GMEM_MOVEABLE | GMEM_ZEROINIT
+            if not h:
+                raise RuntimeError("GlobalAlloc failed")
+            ptr = kernel32.GlobalLock(h)
+            if not ptr:
+                raise RuntimeError("GlobalLock failed")
+            try:
+                ctypes.memmove(ptr, data, len(data))
+            finally:
+                kernel32.GlobalUnlock(h)
+            if not user32.SetClipboardData(fmt, h):
+                raise RuntimeError("SetClipboardData failed")
+            h = None  # 所有权已交给系统
+            return True
+        except Exception:
+            if h:
+                kernel32.GlobalFree(h)
+            if i < retries - 1:
+                time.sleep(delay)
+        finally:
+            if opened:
+                user32.CloseClipboard()
+    return False
+
+
+def restore_clipboard(snap, retries=4, delay=0.03):
+    """按发送前快照把用户原剪贴板写回（文本 / 图片 / 文件列表）。"""
+    if not snap:
+        return
+    kind = snap.get("kind")
+    try:
+        if kind == "text":
+            text = snap.get("text") or ""
+            if text:
+                safe_clipboard_copy(text, retries=max(4, retries), delay=delay)
+        elif kind == "dib":
+            data = snap.get("data") or b""
+            if data:
+                _write_clipboard_blob(CF_DIB, data, retries=max(3, retries), delay=delay)
+        elif kind == "files":
+            paths = snap.get("files") or []
+            if paths:
+                blob = ("\x00".join(paths) + "\x00\x00").encode("utf-16-le")
+                dropfiles = struct.pack("<IiiII", 20, 0, 0, 0, 1)  # pFiles / pt(8) / fNC=0 / fWide=1
+                _write_clipboard_blob(CF_HDROP, dropfiles + blob, retries=max(3, retries), delay=delay)
+    except Exception:
+        pass
 
 
 def safe_clipboard_copy(text, retries=30, delay=0.05):
@@ -2710,28 +3128,47 @@ def safe_clipboard_copy_image(image_path, retries=3, delay=0.05):
 
 
 def verify_chat_area_changed(img_pre, img_post, layout):
-    """照片发送验收：聊天区内（排除顶栏与输入框）出现显著像素变化即认为新图片气泡已渲染。"""
+    """照片发送验收：聊天区（排除顶栏与输入框）出现显著、成块的新像素才认为新图片气泡已渲染。
+
+    三态返回：
+      True       明确出现新图片气泡（变化成块、面积足够）；
+      False      画面清晰但几乎无变化（大概率未发出，允许受控重试）；
+      "UNCERTAIN" 抓图异常或变化不足以确认（小图缩略图/动画/滚动），调用方应按已发出处理
+                  并终止重试，避免实际已发出时重复发图。
+    """
     try:
-        if not img_pre or not img_post:
-            return False
+        if img_pre is None or img_post is None:
+            return "UNCERTAIN"
         a = np.array(img_pre)
         b = np.array(img_post)
         if a.shape != b.shape or a.ndim != 3:
-            return False
+            return "UNCERTAIN"
         H, W = b.shape[:2]
         x1 = min(W - 1, max(0, int(layout.get("chat_start_x", 320)) + 5))
         y1 = min(H - 1, max(0, int(layout.get("header_h", 70)) + 5))
         y2 = max(y1, min(H, int(H - layout.get("input_h", 140))))
         x2 = max(x1, W - 5)
         if x2 <= x1 or y2 <= y1:
-            return False
+            return "UNCERTAIN"
         diff = np.max(
             np.abs(a[y1:y2, x1:x2].astype(np.int16) - b[y1:y2, x1:x2].astype(np.int16)),
             axis=2,
         )
-        return int(np.sum(diff > 30)) >= 300
+        mask = diff > 30
+        changed = int(mask.sum())
+        if changed < 300:
+            return False  # 几乎无变化：大概率未发出
+        if changed >= 800:
+            ys, xs = np.where(mask)
+            bh = int(ys.max() - ys.min() + 1)
+            bw = int(xs.max() - xs.min() + 1)
+            density = changed / float(max(1, bw * bh))
+            # 新图片气泡：变化成块（尺寸够大、非零散噪点/滚动条细线/光标闪烁）
+            if bw >= 50 and bh >= 40 and density >= 0.15:
+                return True
+        return "UNCERTAIN"  # 有变化但不足以确认：不贸然重发
     except Exception:
-        return False
+        return "UNCERTAIN"
 
 
 def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None):
@@ -2820,12 +3257,8 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None)
     else:
         log(f"📤 正在回复【{target}】: {final_reply}")
 
-    # 剪贴板原子快照保护
-    user_old_clip = None
-    try:
-        user_old_clip = pyperclip.paste()
-    except Exception:
-        pass
+    # 剪贴板完整快照保护（文本/图片/文件；原实现只快照文本，非文本会被发送覆盖丢失）
+    clip_snap = snapshot_clipboard()
 
     send_success = False
     send_unverified = False
@@ -2857,11 +3290,24 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None)
         input_safe_y = int(cur_H - cur_layout["input_h"] * 0.55)
         input_safe_x = int(cur_layout["chat_start_x"] + 0.40 * (cur_W - cur_layout["chat_start_x"]))
         staged_ok = False
+        # 发送前若输入框已有残留文字（上一轮发送失败/中断留下，例如被丢失的 v），必须先清空：
+        # 否则本次粘贴会叠在残留后面，内容核对因“包含预期”而放行，会把残留一起发给好友。
+        had_residue = bool(input_box_has_text(img_pre, cur_layout))
 
         if not use_foreground:
             # 3A. 后台通道：不激活微信、不抢物理键盘，遮挡/浏览器全屏/离屏均可投递
             post_click_client_point(hwnd, input_safe_x, input_safe_y)
             time.sleep(0.04)
+
+            if had_residue:
+                clear_input_box_background(hwnd)
+                time.sleep(0.05)
+                img_clean, _, _ = grab_wechat_window(hwnd)
+                if img_clean and input_box_has_text(img_clean, cur_layout):
+                    log(f"⚠️ [后台清空残留失败(尝试 {attempt}/2)] 输入框仍有残留文字，切换前台提权兜底重试...")
+                    restore_user_foreground(user_orig_hwnd, hwnd)
+                    time.sleep(0.05)
+                    continue
 
             paste_ok = _post_ctrl_key_message(hwnd, 0x56, hold=0.04, settle=0.18)  # Ctrl+V
             if not paste_ok:
@@ -2885,8 +3331,15 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None)
                     time.sleep(0.05)
                     continue
             else:
-                # 照片粘贴后直接走 Enter + 聊天区差分验收，未出现新图片气泡会自动重试
-                staged_ok = True
+                # 照片粘贴后先确认输入框出现图片预览（缩略图墨迹）再按 Enter；原逻辑直接
+                # staged_ok=True 按 Enter，粘贴异常时可能把空框/错误内容发出后靠聊天区差分才发现。
+                img_stage, _, _ = grab_wechat_window(hwnd)
+                staged_ok = bool(img_stage and input_box_has_text(img_stage, cur_layout))
+                if not staged_ok:
+                    log(f"⚠️ [后台照片粘贴未生效(尝试 {attempt}/2)] 输入框未出现图片预览，切换前台提权兜底重试...")
+                    restore_user_foreground(user_orig_hwnd, hwnd)
+                    time.sleep(0.05)
+                    continue
 
             enter_ok = _post_key_message(hwnd, 0x0D, hold=0.025, settle=0.0)  # Enter 发送
             if not enter_ok:
@@ -2920,22 +3373,10 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None)
                 restore_user_foreground(user_orig_hwnd, hwnd)
                 continue
 
-            # 重试前先清空输入框残留文字（上一次 Enter 未生效时，粘贴内容还留在框里，
-            # 直接再粘一次会变成重复叠加，如「？？？」变成「？？？？？？」）
-            if attempt > 1:
-                try:
-                    user32.keybd_event(0x11, 0, 0, 0)
-                    user32.keybd_event(0x41, 0, 0, 0)
-                    time.sleep(0.01)
-                    user32.keybd_event(0x41, 0, 0x0002, 0)
-                    user32.keybd_event(0x11, 0, 0x0002, 0)
-                    time.sleep(0.02)
-                    user32.keybd_event(0x08, 0, 0, 0)
-                    time.sleep(0.01)
-                    user32.keybd_event(0x08, 0, 0x0002, 0)
-                    time.sleep(0.04)
-                except Exception:
-                    pass
+            # 重试前先清空输入框残留文字（上一次 Enter 未生效/后台粘贴只键入 v 时，内容还留在框里，
+            # 直接再粘一次会变成重复叠加，如「？？？」变成「？？？？？？」或「v预期内容」）
+            if attempt > 1 or had_residue:
+                clear_input_box_foreground()
 
             # Ctrl+V 粘贴（前台通道）
             try:
@@ -2956,26 +3397,20 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None)
                     log(f"⚠️ [前台粘贴未生效(尝试 {attempt}/2)] 输入框未出现待发文字，放弃本次回车防误判...")
                     restore_user_foreground(user_orig_hwnd, hwnd)
                     continue
-                if not input_box_content_ok(img_stage, cur_layout, final_reply):
+                if not input_box_content_ok(img_stage, cur_layout, final_reply, strict_unreadable=False):
                     # 清空被粘错的残留文字，避免下一轮重试把内容叠加在残留文字后面
-                    try:
-                        user32.keybd_event(0x11, 0, 0, 0)
-                        user32.keybd_event(0x41, 0, 0, 0)
-                        time.sleep(0.01)
-                        user32.keybd_event(0x41, 0, 0x0002, 0)
-                        user32.keybd_event(0x11, 0, 0x0002, 0)
-                        time.sleep(0.02)
-                        user32.keybd_event(0x08, 0, 0, 0)
-                        time.sleep(0.01)
-                        user32.keybd_event(0x08, 0, 0x0002, 0)
-                        time.sleep(0.04)
-                    except Exception:
-                        pass
+                    clear_input_box_foreground()
                     log(f"⚠️ [前台粘贴内容异常(尝试 {attempt}/2)] 输入框内容与预期回复不符，已清空残留并放弃本次发送防误发...")
                     restore_user_foreground(user_orig_hwnd, hwnd)
                     continue
             else:
-                staged_ok = True
+                # 照片粘贴后同样先确认输入框出现图片预览，没出现就不按 Enter，防误发
+                img_stage, _, _ = grab_wechat_window(hwnd)
+                staged_ok = bool(img_stage and input_box_has_text(img_stage, cur_layout))
+                if not staged_ok:
+                    log(f"⚠️ [前台照片粘贴未生效(尝试 {attempt}/2)] 输入框未出现图片预览，放弃本次回车防误发...")
+                    restore_user_foreground(user_orig_hwnd, hwnd)
+                    continue
 
             # 回车发送 + 还原焦点
             try:
@@ -2992,8 +3427,15 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None)
         restore_user_foreground(user_orig_hwnd, hwnd)
 
         if image_path:
-            if verify_chat_area_changed(img_pre, img_post, cur_layout):
+            verdict_img = verify_chat_area_changed(img_pre, img_post, cur_layout)
+            if verdict_img is True:
                 send_success = True
+                success_mode = "foreground" if use_foreground else "background"
+                break
+            if verdict_img == "UNCERTAIN":
+                log(f"⚠️ [照片验收无法判定] 聊天区变化不足以确认新图片气泡，安全熔断按已发出处理防重复发图，请留意好友【{target}】是否收到。")
+                send_success = True
+                send_unverified = True
                 success_mode = "foreground" if use_foreground else "background"
                 break
             log(f"⚠️ [照片验收未通过(尝试 {attempt}/2)] 聊天区未出现新图片气泡，重试粘贴发送...")
@@ -3025,9 +3467,8 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None)
     # 最后再确保一次前台焦点回到用户原窗口
     restore_user_foreground(user_orig_hwnd, hwnd)
 
-    # 还原用户原本的剪贴板 (仅当原剪贴板为非空文本时写回，避免冲掉用户复制的图片/文件)
-    if user_old_clip:
-        safe_clipboard_copy(user_old_clip, retries=2, delay=0.02)
+    # 按快照还原用户原剪贴板（文本/图片/文件列表），避免发送后把用户复制的内容冲掉
+    restore_clipboard(clip_snap, retries=4, delay=0.03)
 
     if send_success and send_unverified:
         if image_path:
@@ -3459,10 +3900,10 @@ def scan_and_reply_wechat(hwnd):
                         # 等 noway 推送（本地队列事件，最多 2s）：结果一到就当场回发，
                         # 不必等下一轮扫描（一轮扫描要 OCR，约 1s）。
                         try:
-                            text = NOWAY_REPLY_QUEUE.get(timeout=2.0)
+                            reply_item = NOWAY_REPLY_QUEUE.get(timeout=2.0)
                         except queue.Empty:
-                            text = None
-                        if text is not None and _send_noway_reply(text, hwnd, rect, layout):
+                            reply_item = None
+                        if reply_item is not None and _send_noway_reply(reply_item, hwnd, rect, layout):
                             reset_scan_caches(chat_only=False)
                 # 转发成功即推进已处理签名，避免每轮重复沉降
                 if forwarded:

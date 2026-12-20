@@ -81,6 +81,33 @@ class HomePage(QWidget):
         status_row.addWidget(self.cardBot, 1)
         root.addLayout(status_row)
 
+        # noway backend service card (status + start/stop + auto-start option)
+        noway_card = CardWidget(self)
+        noway_lay = QHBoxLayout(noway_card)
+        noway_lay.setContentsMargins(16, 12, 14, 12)
+        noway_lay.setSpacing(12)
+
+        self.icoNoway = IconWidget("server", size=28, parent=noway_card)
+        noway_txt = QVBoxLayout()
+        noway_txt.setSpacing(2)
+        noway_txt.addWidget(StrongBodyLabel("noway 服务", noway_card))
+        self.lblNowayStatus = BodyLabel("⚪ 检测中...", noway_card)
+        noway_txt.addWidget(self.lblNowayStatus)
+        noway_lay.addWidget(self.icoNoway)
+        noway_lay.addLayout(noway_txt, 1)
+
+        self.chkAutoStartNoway = ModernCheckBox("随转发自动启动", noway_card)
+        self.chkAutoStartNoway.setToolTip(
+            "勾选后，点击「启动转发」时若 noway 未运行会先自动启动它；\n"
+            "取消勾选则仅在手动点击「启动 noway」时启动。"
+        )
+        self.btnStartNoway = PushButton("play", "启动 noway", noway_card)
+        self.btnStopNoway = PushButton("pause", "停止 noway", noway_card)
+        noway_lay.addWidget(self.chkAutoStartNoway)
+        noway_lay.addWidget(self.btnStartNoway)
+        noway_lay.addWidget(self.btnStopNoway)
+        root.addWidget(noway_card)
+
         # Action bar card
         action_card = CardWidget(self)
         act_lay = QHBoxLayout(action_card)

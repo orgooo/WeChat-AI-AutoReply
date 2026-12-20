@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,75 @@ CONFIG_FILE = os.path.join(WORKSPACE_DIR, "wechat_config_dev.json")
 LOG_FILE = os.path.join(WORKSPACE_DIR, "wechat_bot_dev.log")
 PID_FILE = os.path.join(WORKSPACE_DIR, "wechat_bot_dev.pid")
 BOT_SCRIPT = os.path.join(WORKSPACE_DIR, "wechat_ai_bot_dev.py")
+
+
+# ---------------------------------------------------------------------------
+# noway 后端服务（本地转发后端，默认端口 6656）
+# ---------------------------------------------------------------------------
+def _resolve_noway_dir() -> str:
+    """定位 noway 工程目录：显式 NOWAY_DIR > 兄弟目录 ..\\noway > D:////code////noway。"""
+    env_dir = (os.environ.get("NOWAY_DIR") or "").strip()
+    candidates: list[str] = []
+    if env_dir:
+        candidates.append(env_dir)
+    candidates.append(os.path.normpath(os.path.join(WORKSPACE_DIR, "..", "noway")))
+    candidates.append(r"D://code//noway")
+    for cand in candidates:
+        if os.path.isdir(os.path.join(cand, "target", "debug")) or os.path.isdir(
+            os.path.join(cand, "target", "release")
+        ):
+            return os.path.abspath(cand)
+    for cand in candidates:
+        if os.path.isdir(cand):
+            return os.path.abspath(cand)
+    return os.path.abspath(candidates[1])
+
+
+NOWAY_DIR = _resolve_noway_dir()
+NOWAY_PORT = 6656
+NOWAY_START_TIMEOUT = 25.0
+NOWAY_EXE_CANDIDATES = (
+    os.path.join(NOWAY_DIR, "target", "debug", "wxwebhook.exe"),
+    os.path.join(NOWAY_DIR, "target", "release", "wxwebhook.exe"),
+)
+NOWAY_STDOUT = os.path.join(NOWAY_DIR, "logs", "local_stdout.txt")
+NOWAY_STDERR = os.path.join(NOWAY_DIR, "logs", "local_stderr.txt")
+# 与 D:////code////start_all.ps1 保持同一套本地启动环境（改动需两边同步）
+NOWAY_ENV = {
+    "DATABASE_URL": "sqlite://data/noway.db",
+    "SERVER_PORT": str(NOWAY_PORT),
+    "AUTH_TOKEN": "test-auth-token",
+    "CHAT_TOKEN": "test-chat-token",
+    "LOCAL_TEST": "true",
+    "LOCAL_NO_SIDE_EFFECTS": "1",
+}
+
+
+def _is_port_listening(port: int, timeout: float = 0.25) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _read_file_tail(path: str, max_bytes: int = 1200) -> str:
+    """读日志文件末尾若干行（去 ANSI 颜色），用于 noway 启动失败时回显原因。"""
+    try:
+        if not os.path.exists(path):
+            return ""
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            data = f.read(max_bytes)
+        text = data.decode("utf-8", errors="replace").replace("\r\n", "\n")
+        text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        return "\n".join(lines[-6:])
+    except Exception:
+        return ""
+
 
 # Use private WinDLL instances so argtypes/restype never mutate global ctypes.windll singletons
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -397,10 +467,15 @@ def _safe_float(val, default: float, min_v: float | None = None, max_v: float | 
 class _BridgeSignals(QObject):
     """Thread-safe Qt signals for background monitor and async sandbox requests."""
 
-    monitorUpdated = Signal(str, str, str, str, str, bool, int)
+    monitorUpdated = Signal(str, str, str, str, str, str, str, bool, int)
     sandboxFinished = Signal(str)
     sendFinished = Signal(str)
     botActionFinished = Signal(str, str, str)
+    nowayActionFinished = Signal(str, str, str)
+
+
+class _NowayAutoStartError(Exception):
+    """「随转发自动启动 noway」失败时中止转发启动（Fail-Fast）。"""
 
 
 class WeChatBotGUI(FramelessMainWindow):
@@ -426,8 +501,13 @@ class WeChatBotGUI(FramelessMainWindow):
         self._bot_pid_lock = threading.Lock()
         self._cached_bot_pid = None
         self._bot_action_busy = False
+        self._noway_pid_lock = threading.Lock()
+        self._cached_noway_pid = None
+        self._noway_op_lock = threading.Lock()
+        self._noway_action_busy = False
         self._last_ui_wx = None
         self._last_ui_bot = None
+        self._last_ui_noway = None
         self._last_ui_offscreen = None
         self._last_bot_iconic_paused = False
         self._signals = _BridgeSignals(self)
@@ -435,6 +515,7 @@ class WeChatBotGUI(FramelessMainWindow):
         self._signals.sandboxFinished.connect(self._on_sandbox_finished)
         self._signals.sendFinished.connect(self._on_send_finished)
         self._signals.botActionFinished.connect(self._on_bot_action_finished)
+        self._signals.nowayActionFinished.connect(self._on_noway_action_finished)
 
         self._route_map: dict[str, QWidget] = {}
         self._init_pages()
@@ -497,13 +578,20 @@ class WeChatBotGUI(FramelessMainWindow):
 
     def _init_pages(self):
         self.homePage = HomePage(self)
-        for lbl in (self.homePage.lblWxStatus, self.homePage.lblBotStatus):
+        for lbl in (
+            self.homePage.lblWxStatus,
+            self.homePage.lblBotStatus,
+            self.homePage.lblNowayStatus,
+        ):
             lbl.setFont(build_ui_font(14, QFont.Weight.DemiBold))
             # 状态标签强制单行显示：避免启动/停止时卡片高度跳动（关闭自动换行与向下拉伸）
             lbl.setWordWrap(False)
             lbl.setMinimumHeight(lbl.fontMetrics().height())
         self.homePage.lblBotStatus.setToolTip(
             "启动前请将微信左侧消息列表滑至顶层，防止消息识别不到"
+        )
+        self.homePage.lblNowayStatus.setToolTip(
+            f"noway 转发后端服务（端口 {NOWAY_PORT}）\n目录：{NOWAY_DIR}\n日志：{NOWAY_STDERR}"
         )
         self.whitelistPage = WhitelistPage(self)
         self.sandboxPage = SandboxPage(self)
@@ -547,6 +635,11 @@ class WeChatBotGUI(FramelessMainWindow):
         self.homePage.btnShortcut.clicked.connect(self.create_desktop_shortcut)
         self.homePage.btnOpenLog.clicked.connect(self.open_log_file)
         self.homePage.btnClearLog.clicked.connect(self.clear_logs)
+
+        # noway service card
+        self.homePage.btnStartNoway.clicked.connect(self.start_noway)
+        self.homePage.btnStopNoway.clicked.connect(self.stop_noway)
+        self.homePage.chkAutoStartNoway.toggled.connect(self._on_auto_start_noway_toggled)
 
         # Whitelist page
         self.whitelistPage.swWlMode.checkedChanged.connect(
@@ -675,6 +768,8 @@ class WeChatBotGUI(FramelessMainWindow):
         except Exception:
             pass
 
+        # noway 服务独立于控制中心运行（与 start_all.ps1 口径一致），关闭窗口不停止它；
+        # 需要停止请在控制台点击「停止 noway」。
         # 3) 把离屏中的微信召回桌面（静默还原，不抢焦点）
         try:
             self._restore_wechat_from_offscreen(
@@ -720,6 +815,7 @@ class WeChatBotGUI(FramelessMainWindow):
             ],
             "enable_image_vision": True,
             "enable_voice_to_text": False,
+            "auto_start_noway": True,
             "webhook": {
                 "enabled": False,
                 "url": "",
@@ -777,6 +873,11 @@ class WeChatBotGUI(FramelessMainWindow):
                     f"读取配置文件 wechat_config_dev.json 失败（可能是手动编辑导致 JSON 语法错误）：\n{e}"
                     f"{bak_note}\n\n当前已临时加载默认配置，请核对并恢复 webhook 地址与好友白名单后再保存。"
                 )
+        # noway 自动启动开关：兼容手改成字符串或缺失的情况
+        _asn = default.get("auto_start_noway", True)
+        if isinstance(_asn, str):
+            _asn = _asn.strip().lower() in ("1", "true", "yes", "on")
+        default["auto_start_noway"] = bool(_asn)
         return default
 
     def save_config(self) -> bool:
@@ -832,6 +933,11 @@ class WeChatBotGUI(FramelessMainWindow):
         for b in c.get("blacklist", []):
             self.whitelistPage.listBl.addItem(b)
 
+        # noway auto-start option
+        self.homePage.chkAutoStartNoway.blockSignals(True)
+        self.homePage.chkAutoStartNoway.setChecked(bool(c.get("auto_start_noway", True)))
+        self.homePage.chkAutoStartNoway.blockSignals(False)
+
     def save_ui_to_config(self, show_msg: bool = True):
         self.config_data["whitelist_mode"] = bool(self.whitelistPage.swWlMode.isChecked())
         self.config_data["whitelist"] = [
@@ -863,6 +969,18 @@ class WeChatBotGUI(FramelessMainWindow):
             self.whitelistPage.swWlMode.blockSignals(True)
             self.whitelistPage.swWlMode.setChecked(old_val)
             self.whitelistPage.swWlMode.blockSignals(False)
+
+    def _on_auto_start_noway_toggled(self, checked: bool):
+        old_val = bool(self.config_data.get("auto_start_noway", True))
+        new_val = bool(checked)
+        if old_val == new_val:
+            return
+        self.config_data["auto_start_noway"] = new_val
+        if not self.save_config():
+            self.config_data["auto_start_noway"] = old_val
+            self.homePage.chkAutoStartNoway.blockSignals(True)
+            self.homePage.chkAutoStartNoway.setChecked(old_val)
+            self.homePage.chkAutoStartNoway.blockSignals(False)
 
     def add_whitelist(self):
         val = self.whitelistPage.entAddWl.text().strip()
@@ -1372,12 +1490,290 @@ class WeChatBotGUI(FramelessMainWindow):
         else:
             self._alert_error(title, content)
 
+    # ------------------------------------------------------------------
+    # noway 后端服务控制
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _resolve_noway_exe() -> str | None:
+        for path in NOWAY_EXE_CANDIDATES:
+            if os.path.exists(path):
+                return path
+        return None
+
+    def is_target_noway_process(self, proc) -> bool:
+        """仅把 NOWAY_DIR 下启动的 wxwebhook 进程识别为 noway 服务（防误杀其它副本）。"""
+        try:
+            name = (proc.name() or "").lower()
+            if name not in ("wxwebhook.exe", "wxwebhook"):
+                return False
+            exe = proc.exe()
+            if not exe:
+                return False
+            base = os.path.normcase(os.path.normpath(NOWAY_DIR)) + os.sep
+            exe_dir = os.path.normcase(os.path.dirname(os.path.abspath(exe)))
+            return exe_dir.startswith(base)
+        except Exception:
+            return False
+
+    def _iter_noway_candidate_pids(self) -> list[int]:
+        my_pid = os.getpid()
+        pids: list[int] = []
+        try:
+            for p in psutil.process_iter(["pid", "name"]):
+                try:
+                    pid = int(p.info["pid"])
+                    if pid == my_pid:
+                        continue
+                    name = (p.info.get("name") or "").lower()
+                    if name in ("wxwebhook.exe", "wxwebhook"):
+                        pids.append(pid)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return pids
+
+    def noway_status(self) -> tuple[bool, bool, int | None]:
+        """返回 (running, listening, pid)：进程存在 / 端口可连 / 命中 PID。"""
+        my_pid = os.getpid()
+        with self._noway_pid_lock:
+            cached_pid = self._cached_noway_pid
+        pid: int | None = None
+        if cached_pid and cached_pid != my_pid:
+            try:
+                if psutil.pid_exists(cached_pid):
+                    p = psutil.Process(cached_pid)
+                    if self.is_target_noway_process(p):
+                        pid = cached_pid
+            except Exception:
+                pass
+        if pid is None:
+            for cand in self._iter_noway_candidate_pids():
+                if cand == my_pid:
+                    continue
+                try:
+                    p = psutil.Process(cand)
+                    if self.is_target_noway_process(p):
+                        pid = cand
+                        break
+                except Exception:
+                    continue
+        with self._noway_pid_lock:
+            self._cached_noway_pid = pid
+        if pid is None:
+            return False, False, None
+        return True, _is_port_listening(NOWAY_PORT), pid
+
+    def _kill_noway_processes_locked(self) -> tuple[list[int], list[int]]:
+        """终止目标 noway 进程（调用方需持有 _noway_op_lock），返回 (killed, stuck)。"""
+        with self._noway_pid_lock:
+            cached = self._cached_noway_pid
+            self._cached_noway_pid = None
+        candidates = set(self._iter_noway_candidate_pids())
+        if cached:
+            candidates.add(cached)
+        killed: list[int] = []
+        stuck: list[int] = []
+        for pid in sorted(candidates):
+            if pid == os.getpid():
+                continue
+            try:
+                proc = psutil.Process(pid)
+                if not self.is_target_noway_process(proc):
+                    continue
+            except Exception:
+                continue
+            if self._stop_proc_gracefully(proc):
+                killed.append(pid)
+            else:
+                stuck.append(pid)
+        return killed, stuck
+
+    def _start_noway_blocking(self) -> tuple[bool, str]:
+        """启动 noway（调用方需持有 _noway_op_lock）。返回 (是否成功, 说明)。"""
+        running, listening, pid = self.noway_status()
+        if running and listening:
+            return True, f"noway 已在运行 (PID {pid})，监听端口 {NOWAY_PORT}。"
+        if running and not listening:
+            # 进程在但端口未监听：按 start_all.ps1 口径先清掉残留再重拉
+            self._kill_noway_processes_locked()
+            time.sleep(0.4)
+
+        exe = self._resolve_noway_exe()
+        if not exe:
+            tried = "\n".join(f"  {p}" for p in NOWAY_EXE_CANDIDATES)
+            return False, (
+                f"未找到 noway 可执行文件，已尝试：\n{tried}\n"
+                f"请先在 noway 目录执行 cargo build 后重试。"
+            )
+
+        env = os.environ.copy()
+        env.update(NOWAY_ENV)
+        try:
+            os.makedirs(os.path.dirname(NOWAY_STDOUT), exist_ok=True)
+        except Exception as e:
+            return False, f"创建 noway 日志目录失败: {e}"
+
+        try:
+            out_f = open(NOWAY_STDOUT, "ab")
+            err_f = open(NOWAY_STDERR, "ab")
+        except Exception as e:
+            return False, f"打开 noway 日志文件失败: {e}"
+
+        try:
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            banner = f"\n===== [{stamp}] 控制台启动 noway =====\n".encode("utf-8")
+            out_f.write(banner)
+            out_f.flush()
+            proc = subprocess.Popen(
+                [exe],
+                cwd=NOWAY_DIR,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=out_f,
+                stderr=err_f,
+                creationflags=subprocess.CREATE_NO_WINDOW
+                | subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
+        except Exception as e:
+            return False, f"启动 noway 进程失败: {e}"
+        finally:
+            try:
+                out_f.close()
+            except Exception:
+                pass
+            try:
+                err_f.close()
+            except Exception:
+                pass
+
+        deadline = time.time() + NOWAY_START_TIMEOUT
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                tail = _read_file_tail(NOWAY_STDERR)
+                hint = f"\n错误输出：\n{tail}" if tail else ""
+                return False, (
+                    f"noway 进程启动后立即退出（返回码 {proc.returncode}）。{hint}"
+                )
+            if _is_port_listening(NOWAY_PORT, timeout=0.2):
+                with self._noway_pid_lock:
+                    self._cached_noway_pid = proc.pid
+                return True, f"noway 服务已启动 (PID {proc.pid})，监听端口 {NOWAY_PORT}。"
+            time.sleep(0.25)
+
+        tail = _read_file_tail(NOWAY_STDERR)
+        hint = f"\n错误输出：\n{tail}" if tail else ""
+        return False, (
+            f"noway 启动后 {NOWAY_START_TIMEOUT:.0f} 秒内端口 {NOWAY_PORT} 未监听。\n"
+            f"错误日志：{NOWAY_STDERR}{hint}"
+        )
+
+    def _stop_noway_blocking(self) -> tuple[bool, str]:
+        """停止 noway（调用方需持有 _noway_op_lock）。返回 (是否成功, 说明)。"""
+        killed, stuck = self._kill_noway_processes_locked()
+        if stuck:
+            stuck_str = ", ".join(str(p) for p in stuck)
+            return False, (
+                f"noway 进程 (PID {stuck_str}) 未能终止（可能以更高权限运行），"
+                f"请以管理员身份重试或手动结束进程。"
+            )
+        if not killed:
+            return True, "当前没有正在运行的 noway 服务。"
+        deadline = time.time() + 5.0
+        while time.time() < deadline and _is_port_listening(NOWAY_PORT, timeout=0.15):
+            time.sleep(0.15)
+        killed_str = ", ".join(str(p) for p in killed)
+        return True, f"已停止 noway 服务 (PID {killed_str})。"
+
+    def _set_noway_buttons_enabled(self, enabled: bool):
+        self.homePage.btnStartNoway.setEnabled(enabled)
+        self.homePage.btnStopNoway.setEnabled(enabled)
+
+    def _on_noway_action_finished(self, level: str, title: str, content: str):
+        self._noway_action_busy = False
+        self._set_noway_buttons_enabled(True)
+        if level == "success":
+            self._toast_success(title, content)
+        elif level == "info":
+            self._toast_info(title, content)
+        else:
+            self._alert_error(title, content)
+
+    def start_noway(self):
+        if self._noway_action_busy:
+            return
+        self._noway_action_busy = True
+        self._set_noway_buttons_enabled(False)
+
+        def _worker():
+            msg = None
+            try:
+                if not self._noway_op_lock.acquire(timeout=30):
+                    msg = ("info", "请稍候", "noway 正在执行其它操作，请稍候再试。")
+                else:
+                    try:
+                        ok, content = self._start_noway_blocking()
+                    finally:
+                        self._noway_op_lock.release()
+                    if ok:
+                        if content.startswith("noway 已在运行"):
+                            msg = ("info", "noway 已在运行", content)
+                        else:
+                            msg = ("success", "noway 已启动", content)
+                    else:
+                        msg = ("error", "启动 noway 失败", content)
+            except Exception as e:
+                msg = ("error", "启动 noway 失败", f"启动 noway 时出错: {e}")
+
+            if self.is_monitoring:
+                try:
+                    self._signals.nowayActionFinished.emit(*msg)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def stop_noway(self):
+        if self._noway_action_busy:
+            return
+        self._noway_action_busy = True
+        self._set_noway_buttons_enabled(False)
+
+        def _worker():
+            msg = None
+            try:
+                if not self._noway_op_lock.acquire(timeout=30):
+                    msg = ("info", "请稍候", "noway 正在执行其它操作，请稍候再试。")
+                else:
+                    try:
+                        ok, content = self._stop_noway_blocking()
+                    finally:
+                        self._noway_op_lock.release()
+                    if ok:
+                        if content.startswith("当前没有正在运行"):
+                            msg = ("info", "noway 未运行", content)
+                        else:
+                            msg = ("info", "noway 已停止", content)
+                    else:
+                        msg = ("error", "停止 noway 受阻", content)
+            except Exception as e:
+                msg = ("error", "停止 noway 失败", f"停止 noway 时出错: {e}")
+
+            if self.is_monitoring:
+                try:
+                    self._signals.nowayActionFinished.emit(*msg)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def start_bot(self):
         if self._bot_action_busy:
             return
         self._bot_action_busy = True
         self._set_bot_buttons_enabled(False)
         self.save_ui_to_config(show_msg=False)
+        auto_start_noway = bool(self.homePage.chkAutoStartNoway.isChecked())
 
         # 方案 B：点击启动时只要微信尚未处于离屏空间（无论是最小化还是在桌面显示），
         # 就自动将其移入离屏，使后台守护进程拉起后立即恢复全速转发（仅在点击启动这一刻执行一次）。
@@ -1400,6 +1796,16 @@ class WeChatBotGUI(FramelessMainWindow):
         def _worker():
             com_hr = _ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
             try:
+                # noway 是转发链路后端（127.0.0.1:6656）：勾选「随转发自动启动」时先确保它在跑
+                if auto_start_noway:
+                    if not self._noway_op_lock.acquire(timeout=30):
+                        raise _NowayAutoStartError("noway 正在执行其它操作，请稍候再试。")
+                    try:
+                        noway_ok, noway_msg = self._start_noway_blocking()
+                    finally:
+                        self._noway_op_lock.release()
+                    if not noway_ok:
+                        raise _NowayAutoStartError(noway_msg)
                 self.kill_bot_processes()
                 time.sleep(0.3)
 
@@ -1467,6 +1873,8 @@ class WeChatBotGUI(FramelessMainWindow):
                         )
                 else:
                     msg = ("error", "启动失败", f"启动守护进程失败，系统返回码: {ret}")
+            except _NowayAutoStartError as e:
+                msg = ("error", "noway 启动失败，转发未启动", str(e))
             except Exception as e:
                 msg = ("error", "启动失败", f"启动守护进程时出错: {e}")
             finally:
@@ -1807,6 +2215,21 @@ class WeChatBotGUI(FramelessMainWindow):
                     bot_text = "⚪ 检测中..."
                     bot_color = "#777777"
 
+                try:
+                    nw_running, nw_listening, nw_pid = self.noway_status()
+                    if nw_running and nw_listening:
+                        noway_text = f"🟢 正在运行 (PID: {nw_pid} · 端口 {NOWAY_PORT})"
+                        noway_color = "#107c41"
+                    elif nw_running:
+                        noway_text = f"🟡 进程已起，端口 {NOWAY_PORT} 等待监听…"
+                        noway_color = "#c27803"
+                    else:
+                        noway_text = "⚪ 未启动"
+                        noway_color = "#777777"
+                except Exception:
+                    noway_text = "⚪ 检测中..."
+                    noway_color = "#777777"
+
                 new_logs = ""
                 log_gen = self._log_gen
                 if os.path.exists(LOG_FILE):
@@ -1850,7 +2273,15 @@ class WeChatBotGUI(FramelessMainWindow):
                     break
                 try:
                     self._signals.monitorUpdated.emit(
-                        wx_text, wx_color, bot_text, bot_color, new_logs, wx_offscreen, log_gen
+                        wx_text,
+                        wx_color,
+                        bot_text,
+                        bot_color,
+                        noway_text,
+                        noway_color,
+                        new_logs,
+                        wx_offscreen,
+                        log_gen,
                     )
                 except Exception:
                     pass
@@ -1865,6 +2296,8 @@ class WeChatBotGUI(FramelessMainWindow):
         wx_color: str,
         bot_text: str,
         bot_color: str,
+        noway_text: str,
+        noway_color: str,
         new_logs: str,
         wx_offscreen: bool,
         log_gen: int = 0,
@@ -1903,6 +2336,13 @@ class WeChatBotGUI(FramelessMainWindow):
                     self.homePage.lblBotStatus.setToolTip("")
             except Exception:
                 pass
+
+        noway_state = (noway_text, noway_color)
+        if noway_state != self._last_ui_noway:
+            self._last_ui_noway = noway_state
+            noway_l, noway_d = color_pairs.get(noway_color, (noway_color, noway_color))
+            self.homePage.lblNowayStatus.setText(noway_text)
+            self.homePage.lblNowayStatus.setTextColor(noway_l, noway_d)
 
         # 边沿触发：转发运行期间微信刚被最小化时弹一次提示，持续最小化不重复弹窗
         is_paused_iconic = (bot_color == "#c27803")
