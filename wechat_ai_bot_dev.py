@@ -2281,7 +2281,10 @@ def get_header_ocr_cached(img, layout):
         if c is not None and c[0] == sig and c[1] == h:
             return c[2]
         res = ocr_header(img, layout)
-        _HEADER_OCR_CACHE = (sig, h, res)
+        # 只缓存非空结果：偶发 OCR 返回空（引擎瞬态/画面半渲染）若缓存下来，
+        # 在顶栏像素不变期间会一直复用空结果 → 误报「顶栏未识别到标题」并触发整轮纠偏。
+        if res:
+            _HEADER_OCR_CACHE = (sig, h, res)
         return res
     except Exception:
         try:
@@ -3270,6 +3273,10 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None)
     # 顶栏像素与上次已核验的完全一致时直接走缓存（省 ~180~320ms）
     res_hdr_now = get_header_ocr_cached(img_now, cur_layout)
     cur_title = extract_active_chat_title(res_hdr_now, cur_layout)
+    if not cur_title:
+        # 顶栏 OCR 偶发空（瞬态）先重试一次再走 2 秒级的侧栏纠偏，避免把已对准的窗口误判为偏离
+        res_hdr_now = ocr_header(img_now, cur_layout)
+        cur_title = extract_active_chat_title(res_hdr_now, cur_layout)
     is_right_target = _header_title_matches(cur_title, [target])[0] if cur_title else False
 
     # 阶段 2（仅当顶栏不是目标好友时，按需补跑左侧会话列表 ROI 重定向纠偏）
