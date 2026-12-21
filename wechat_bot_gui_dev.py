@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 
 from ui.pages import (
     HomePage,
+    NowayPage,
     SandboxPage,
     WhitelistPage,
 )
@@ -623,6 +624,8 @@ class WeChatBotGUI(FramelessMainWindow):
         )
         self.whitelistPage = WhitelistPage(self)
         self.sandboxPage = SandboxPage(self)
+        # noway 后台管理网页（内嵌 rule_editor.html，走本地 noway 服务）
+        self.nowayPage = NowayPage(NOWAY_DIR, NOWAY_PORT, NOWAY_ENV, self)
 
     def _register_page(self, route_key: str, widget: QWidget, icon_name: str, text: str):
         self._route_map[route_key] = widget
@@ -642,6 +645,7 @@ class WeChatBotGUI(FramelessMainWindow):
         self._register_page("home", self.homePage, "home", "控制台")
         self._register_page("whitelist", self.whitelistPage, "people", "白名单")
         self._register_page("sandbox", self.sandboxPage, "bot", "测试沙盒")
+        self._register_page("noway", self.nowayPage, "server", "noway 后台")
         self.sidebar.routeSelected.connect(self.switch_to_route)
 
         self._themeNavItem = self.sidebar.addNavItem(
@@ -1793,6 +1797,11 @@ class WeChatBotGUI(FramelessMainWindow):
     def _on_noway_action_finished(self, level: str, title: str, content: str):
         self._noway_action_busy = False
         self._set_noway_buttons_enabled(True)
+        # 服务启停后后台页面可能连不上/已恢复：重载一次内嵌网页
+        try:
+            self.nowayPage.reload_web()
+        except Exception:
+            pass
         if level == "success":
             self._toast_success(title, content)
         elif level == "info":
@@ -2645,6 +2654,9 @@ if __name__ == "__main__":
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
+    # QtWebEngine（noway 后台内嵌页）要求：必须在创建 QApplication 之前设置
+    # AA_ShareOpenGLContexts，否则加载网页时会直接 abort。
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app = QApplication(sys.argv)
     theme_manager.init_auto_theme()
     if not _acquire_gui_single_instance():

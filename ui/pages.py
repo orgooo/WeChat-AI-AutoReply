@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import os
+
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 
 from ui.theme import build_ui_font
@@ -379,3 +382,145 @@ class SandboxPage(ScrollArea):
         )
         send_lay.addWidget(self.txtSendOut)
         root.addWidget(send_card, 1)
+
+class NowayPage(QWidget):
+    """noway 后台管理网页（规则中心 / 聊天审查 / 画布）的嵌入式视图。
+
+    用 QtWebEngine 加载 noway 仓库根目录的 rule_editor.html，并通过 `?api=` 把
+    API 根指向本地 noway 服务（默认 http://127.0.0.1:6656/api/rule-editor）。
+
+    页面里的 AUTH_TOKEN / CHAT_TOKEN 是前端硬编码的，本地启动环境
+    （start_all.ps1 / 控制中心的 NOWAY_ENV）用的是 test-* 令牌，两者不同；
+    这里在文档创建时注入一段脚本，把 Authorization 改写成当前环境的值
+    （rule-editor 接口用 AUTH_TOKEN，/api/enc-key 注册用 CHAT_TOKEN）。
+    """
+
+    def __init__(
+        self,
+        noway_dir: str,
+        noway_port: int,
+        tokens: dict | None = None,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.setObjectName("nowayPage")
+        self._noway_dir = noway_dir
+        self._noway_port = int(noway_port)
+        self._tokens = dict(tokens or {})
+        self.web = None
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 18, 24, 20)
+        root.setSpacing(14)
+
+        header = QVBoxLayout()
+        header.setSpacing(3)
+        header.addWidget(SubtitleLabel("noway 后台管理", self))
+        cap = CaptionLabel(
+            "直接嵌入规则中心页面（rule_editor.html）：规则链、消息池、聊天审查、服务配置都在这里；"
+            f"数据走本地 noway 服务 http://127.0.0.1:{self._noway_port}/api/rule-editor。",
+            self,
+        )
+        cap.setWordWrap(True)
+        header.addWidget(cap)
+        root.addLayout(header)
+
+        toolbar = CardWidget(self)
+        tb = QHBoxLayout(toolbar)
+        tb.setContentsMargins(14, 10, 14, 10)
+        tb.setSpacing(8)
+        self.lblUrl = CaptionLabel("", toolbar)
+        self.lblUrl.setWordWrap(True)
+        self.btnReload = PushButton("sync", "刷新", toolbar)
+        self.btnOpenBrowser = PushButton("document", "在浏览器打开", toolbar)
+        tb.addWidget(self.lblUrl, 1)
+        tb.addWidget(self.btnReload)
+        tb.addWidget(self.btnOpenBrowser)
+        root.addWidget(toolbar)
+
+
+        try:
+            from PySide6.QtWebEngineCore import QWebEngineScript, QWebEngineSettings
+            from PySide6.QtWebEngineWidgets import QWebEngineView
+        except Exception as e:  # 未安装 QtWebEngine：给可读提示并保留「浏览器打开」
+            root.addWidget(
+                BodyLabel(
+                    f"无法内嵌网页（QtWebEngine 不可用：{e}），可点「在浏览器打开」。",
+                    self,
+                )
+            )
+            self.btnReload.clicked.connect(self._open_in_browser)
+            self.btnOpenBrowser.clicked.connect(self._open_in_browser)
+            return
+
+        self.web = QWebEngineView(self)
+        self.web.setMinimumHeight(420)
+        st = self.web.settings()
+        st.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
+        st.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
+        self.web.page().scripts().insert(self._token_script(QWebEngineScript))
+        self.web.setUrl(self._page_url())
+        root.addWidget(self.web, 1)
+
+        self.lblUrl.setText(self._page_url().toString())
+        self.btnReload.clicked.connect(self.web.reload)
+        self.btnOpenBrowser.clicked.connect(self._open_in_browser)
+
+    def _page_url(self):
+        from PySide6.QtCore import QUrl, QUrlQuery
+
+        # 页面由 noway 服务自身提供（GET /rule-editor），与 API 同源：
+        # 没有 CORS 问题，localStorage 也稳定。?api= 指向本地 API 根。
+        u = QUrl(f"http://127.0.0.1:{self._noway_port}/rule-editor")
+        q = QUrlQuery()
+        q.addQueryItem("api", f"http://127.0.0.1:{self._noway_port}/api/rule-editor")
+        u.setQuery(q)
+        return u
+
+    def _open_in_browser(self):
+        from PySide6.QtGui import QDesktopServices
+
+        QDesktopServices.openUrl(self._page_url())
+
+    def _token_script(self, script_cls):
+        auth = str(self._tokens.get("AUTH_TOKEN", ""))
+        chat = str(self._tokens.get("CHAT_TOKEN", ""))
+        code = (
+            "(function(){"
+            f"var AUTH = {json.dumps(auth)}, CHAT = {json.dumps(chat)};"
+            "var pick = function(u){ return String(u || '').indexOf('/api/enc-key') >= 0 ? CHAT : AUTH; };"
+            "if (window.fetch) {"
+            "  var of = window.fetch;"
+            "  window.fetch = function(input, init) {"
+            "    try {"
+            "      init = init || {};"
+            "      var url = (typeof input === 'string') ? input : ((input && input.url) || '');"
+            "      var h = new Headers(init.headers || (input && input.headers) || {});"
+            "      h.set('Authorization', 'Bearer ' + pick(url));"
+            "      init.headers = h;"
+            "    } catch (e) {}"
+            "    return of.call(this, input, init);"
+            "  };"
+            "}"
+            "try {"
+            "  var xo = XMLHttpRequest.prototype.open, xs = XMLHttpRequest.prototype.setRequestHeader;"
+            "  XMLHttpRequest.prototype.open = function(m, u) { this.__dshUrl = u; return xo.apply(this, arguments); };"
+            "  XMLHttpRequest.prototype.setRequestHeader = function(k, v) {"
+            "    if (String(k).toLowerCase() === 'authorization') { v = 'Bearer ' + pick(this.__dshUrl); }"
+            "    return xs.call(this, k, v);"
+            "  };"
+            "} catch (e) {}"
+            "})();"
+        )
+        s = script_cls()
+        s.setName("noway-local-token")
+        s.setInjectionPoint(script_cls.InjectionPoint.DocumentCreation)
+        s.setWorldId(script_cls.ScriptWorldId.MainWorld)
+        s.setRunsOnSubFrames(False)
+        s.setSourceCode(code)
+        return s
+
+    def reload_web(self):
+        """noway 服务启动/停止后由主窗口调用：重新加载内嵌页面。"""
+        if self.web is not None:
+            self.web.reload()
