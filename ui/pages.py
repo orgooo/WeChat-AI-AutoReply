@@ -429,11 +429,16 @@ class NowayPage(QWidget):
         tb = QHBoxLayout(toolbar)
         tb.setContentsMargins(14, 10, 14, 10)
         tb.setSpacing(8)
-        self.lblUrl = CaptionLabel("", toolbar)
-        self.lblUrl.setWordWrap(True)
+        # 地址可编辑：默认是 noway 服务提供的完整页面；也可以填前端 dev server
+        # （rule-canvas-ui 的 http://127.0.0.1:5173）做前端开发调试。
+        self.entUrl = LineEdit(toolbar)
+        self.entUrl.setText(self._page_url().toString())
+        self.entUrl.setClearButtonEnabled(True)
+        self.btnOpen = PushButton("play", "打开", toolbar)
         self.btnReload = PushButton("sync", "刷新", toolbar)
         self.btnOpenBrowser = PushButton("document", "在浏览器打开", toolbar)
-        tb.addWidget(self.lblUrl, 1)
+        tb.addWidget(self.entUrl, 1)
+        tb.addWidget(self.btnOpen)
         tb.addWidget(self.btnReload)
         tb.addWidget(self.btnOpenBrowser)
         root.addWidget(toolbar)
@@ -449,6 +454,7 @@ class NowayPage(QWidget):
                     self,
                 )
             )
+            self.btnOpen.clicked.connect(self._open_in_browser)
             self.btnReload.clicked.connect(self._open_in_browser)
             self.btnOpenBrowser.clicked.connect(self._open_in_browser)
             return
@@ -462,7 +468,7 @@ class NowayPage(QWidget):
         self.web.setUrl(self._page_url())
         root.addWidget(self.web, 1)
 
-        self.lblUrl.setText(self._page_url().toString())
+        self.btnOpen.clicked.connect(self._open_entered)
         self.btnReload.clicked.connect(self.web.reload)
         self.btnOpenBrowser.clicked.connect(self._open_in_browser)
 
@@ -477,10 +483,19 @@ class NowayPage(QWidget):
         u.setQuery(q)
         return u
 
+    def _open_entered(self):
+        """打开地址栏里的 URL（可指向 noway 服务页面或前端 dev server）。"""
+        from PySide6.QtCore import QUrl
+
+        u = QUrl(self.entUrl.text().strip())
+        if u.isValid() and not u.isEmpty() and self.web is not None:
+            self.web.setUrl(u)
+
     def _open_in_browser(self):
+        from PySide6.QtCore import QUrl
         from PySide6.QtGui import QDesktopServices
 
-        QDesktopServices.openUrl(self._page_url())
+        QDesktopServices.openUrl(QUrl(self.entUrl.text().strip()) if self.entUrl.text().strip() else self._page_url())
 
     def _token_script(self, script_cls):
         auth = str(self._tokens.get("AUTH_TOKEN", ""))
