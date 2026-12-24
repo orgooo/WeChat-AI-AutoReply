@@ -2850,8 +2850,7 @@ BOT_RUNTIME_STATE = {
     "loop_error_streak": 0,
     "last_loop_error": "",
 }
-# 启动就绪通知：同一次启动的所有重试共用同一个 client_msg_no（noway 幂等去重 + 不重复 Push）
-_STARTUP_NOTIFY_CLIENT_MSG_NO = f"wechat-bot-ready-{int(BOT_STARTED_AT * 1000)}-{os.getpid()}"
+# 启动就绪通知：直接作为一条微信消息发给通知对象（不再走 noway /internal-notify）
 _STARTUP_NOTIFY_STATE = {
     "sent": False,
     "sent_listener_ok": False,
@@ -3230,38 +3229,6 @@ def _noway_probe(timeout=1.5):
         return False, f"{type(e).__name__}: {e}"
 
 
-def post_noway_internal_notify(content, client_msg_no, push=True, timeout=3.0):
-    """向 noway 写一条内部服务通知（落 IM + WS/可选华为 Push，不经微信转发桥）。
-
-    为什么不用 /send：/send 当主人命令解析，回执可能落进「等待命令结果」窗口被回发好友；
-    /internal-notify 在 noway 侧打 InternalNotice 标记，永不走微信桥。
-    """
-    content = str(content or "").strip()
-    if not content:
-        return False, "content 为空"
-    payload = {
-        "content": content,
-        "push": bool(push),
-        "client_msg_no": str(client_msg_no),
-    }
-    headers = {
-        "Content-Type": "application/json; charset=utf-8",
-        "Authorization": "Bearer " + NOWAY_BEARER,
-    }
-    try:
-        resp = requests.post(
-            NOWAY_API_BASE + "/internal-notify",
-            json=payload,
-            headers=headers,
-            timeout=timeout,
-        )
-        if 200 <= resp.status_code < 300:
-            return True, ""
-        return False, f"HTTP {resp.status_code}: {resp.text[:120]}"
-    except Exception as e:
-        return False, f"{type(e).__name__}: {e}"
-
-
 def _update_wechat_state(hwnd, ver):
     iconic = False
     if hwnd:
@@ -3375,8 +3342,61 @@ def _startup_notify_text(cfg, noway_ok=True, noway_err=""):
     return "\n".join(lines)
 
 
+def _startup_notify_target(cfg):
+    """启动通知的微信接收对象：优先配置 startup_notify_target，未配置用白名单首位好友。"""
+    try:
+        explicit = str((cfg or {}).get("startup_notify_target") or "").strip()
+    except Exception:
+        explicit = ""
+    if explicit:
+        return explicit
+    try:
+        for w in ((cfg or {}).get("whitelist") or []):
+            name = str(w).strip()
+            if name:
+                return name
+    except Exception:
+        pass
+    return "文件传输助手"
+
+
+def send_startup_notify_wechat(cfg, text):
+    """把启动/恢复通知直接作为一条微信消息发出（不经过 noway，不依赖 noway 在线）。
+
+    复用真实发送链路（含读库验收、离屏临时移回、焦点/剪贴板还原），发送期间置
+    `_NOWAY_SEND_ACTIVE` 让主扫描避让，避免抢占输入框。返回 (ok, err)。
+    """
+    text = str(text or "").strip()
+    if not text:
+        return False, "通知内容为空"
+    target = _startup_notify_target(cfg)
+    if not target:
+        return False, "没有可用的微信通知对象"
+    try:
+        env_block = _noway_env_block_reason()
+    except Exception as env_err:
+        env_block = f"环境预检异常：{env_err}"
+    if env_block:
+        return False, env_block
+    hwnd = _noway_resolve_wechat_hwnd()
+    if not hwnd:
+        return False, "未找到微信窗口"
+    _NOWAY_SEND_ACTIVE[0] = True
+    try:
+        result = send_reply_serialized(hwnd, None, None, target, text, lock_timeout=30.0)
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+    finally:
+        _NOWAY_SEND_ACTIVE[0] = False
+    if result is None:
+        return False, "发送锁被其他发送占用"
+    if not result:
+        return False, "微信消息发送未成功"
+    return True, ""
+
+
 def _startup_notify_worker(cfg):
-    """启动就绪通知后台线程：noway 暂不可达时退避重试（同一 client_msg_no，幂等不重复 Push）。"""
+    """启动就绪通知后台线程：直接发成微信消息；暂发不出时退避重试（不依赖 noway 在线）。"""
     attempts = 0
     backoff = 2.0
     while True:
@@ -3385,12 +3405,13 @@ def _startup_notify_worker(cfg):
         _refresh_runtime_db_state()
         noway_ok, noway_err = _noway_probe(timeout=1.5)
         text = _startup_notify_text(cfg, noway_ok=noway_ok, noway_err=noway_err)
-        ok, err = post_noway_internal_notify(text, _STARTUP_NOTIFY_CLIENT_MSG_NO, push=True)
+        target = _startup_notify_target(cfg)
+        ok, err = send_startup_notify_wechat(cfg, text)
         if ok:
             _STARTUP_NOTIFY_STATE["sent"] = True
             _STARTUP_NOTIFY_STATE["sent_listener_ok"] = bool(BOT_RUNTIME_STATE.get("listener_ok"))
             _STARTUP_NOTIFY_STATE["last_error"] = ""
-            log(f"📣 [启动通知] 已发送服务就绪通知到 noway（第 {attempts} 次尝试）")
+            log(f"📣 [启动通知] 已直接发送微信消息给【{target}】（第 {attempts} 次尝试）")
             return
         _STARTUP_NOTIFY_STATE["last_error"] = err
         now = time.time()
@@ -3401,27 +3422,24 @@ def _startup_notify_worker(cfg):
         ):
             _STARTUP_NOTIFY_STATE["last_log_err"] = err
             _STARTUP_NOTIFY_STATE["last_log_at"] = now
-            log(f"⚠️ [启动通知] 发送失败（第 {attempts} 次）：{err}，{int(backoff)}s 后重试")
+            log(f"⚠️ [启动通知] 发送微信消息失败（第 {attempts} 次）：{err}，{int(backoff)}s 后重试")
         time.sleep(backoff)
         backoff = min(30.0, backoff * 1.6)
 
 
 def _send_listener_recovered_notice():
-    """启动通知发出后回调监听才恢复：补发一条更新（独立幂等键）。"""
+    """启动通知发出后回调监听才恢复：补发一条更新（直接发成微信消息）。"""
     try:
         cfg = load_config()
         _refresh_runtime_db_state()
         noway_ok, noway_err = _noway_probe(timeout=1.5)
         text = _startup_notify_text(cfg, noway_ok=noway_ok, noway_err=noway_err)
-        ok, err = post_noway_internal_notify(
-            text,
-            _STARTUP_NOTIFY_CLIENT_MSG_NO + "-recovered",
-            push=True,
-        )
+        target = _startup_notify_target(cfg)
+        ok, err = send_startup_notify_wechat(cfg, text)
         if ok:
-            log("📣 [启动通知] 回调监听已恢复，已补发就绪状态通知到 noway")
+            log(f"📣 [启动通知] 回调监听已恢复，已补发就绪状态微信消息给【{target}】")
         else:
-            log(f"⚠️ [启动通知] 回调监听恢复通知发送失败：{err}")
+            log(f"⚠️ [启动通知] 回调监听恢复通知微信消息发送失败：{err}")
     except Exception as e:
         log(f"⚠️ [启动通知] 回调监听恢复通知异常：{e}")
 
