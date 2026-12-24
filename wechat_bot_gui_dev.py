@@ -1680,15 +1680,107 @@ class WeChatBotGUI(FramelessMainWindow):
                 stuck.append(pid)
         return killed, stuck
 
-    def _start_noway_blocking(self) -> tuple[bool, str]:
-        """启动 noway（调用方需持有 _noway_op_lock）。返回 (是否成功, 说明)。"""
+    def _noway_active_user_count(self) -> int | None:
+        """查询 noway 当前在线账号数（拿不到返回 None）。"""
+        for token in (NOWAY_ENV.get("AUTH_TOKEN"), NOWAY_ENV.get("CHAT_TOKEN")):
+            if not token:
+                continue
+            try:
+                r = requests.get(
+                    f"http://127.0.0.1:{NOWAY_PORT}/api/ops/pause-state",
+                    headers={"Authorization": f"Bearer {token}"},
+                    timeout=2.0,
+                )
+            except Exception:
+                return None
+            if r.status_code == 200:
+                try:
+                    return int(r.json().get("active_users", 0))
+                except Exception:
+                    return None
+            if r.status_code != 401:
+                return None
+        return None
+
+    def _start_noway_accounts(self, timeout: float = 10.0) -> tuple[bool, str]:
+        """通过 noway 的 App 命令入口显式发送「？启动」，拉起网站账号与有头浏览器。
+
+        刚监听端口时后端可能仍在装载 dict/运行参数，短暂重试直到命令被受理。
+        """
+        deadline = time.time() + timeout
+        last_err = "未知错误"
+        while True:
+            remain = deadline - time.time()
+            try:
+                r = requests.post(
+                    f"http://127.0.0.1:{NOWAY_PORT}/api/chat/send",
+                    json={"msg_type": 1, "content": "？启动"},
+                    headers={
+                        "Authorization": "Bearer " + str(NOWAY_ENV.get("CHAT_TOKEN") or ""),
+                    },
+                    timeout=max(0.8, min(3.0, remain)),
+                )
+            except Exception as e:
+                last_err = str(e)
+            else:
+                if r.status_code == 200:
+                    return True, ""
+                last_err = f"HTTP {r.status_code}: {r.text[:120]}"
+            if time.time() >= deadline:
+                return False, f"触发网站账号启动失败: {last_err}"
+            time.sleep(0.4)
+
+    def _wait_noway_active_users(self, timeout: float = 12.0) -> int | None:
+        """等待 `？启动` 生效（账号进入在线列表），返回最后观测到的在线数。"""
+        deadline = time.time() + timeout
+        last: int | None = None
+        while True:
+            active = self._noway_active_user_count()
+            if active is not None:
+                last = active
+                if active > 0:
+                    return active
+            if time.time() >= deadline:
+                return last
+            time.sleep(0.5)
+
+    def _ensure_noway_accounts_started(self, base_msg: str) -> tuple[bool, str]:
+        """后端已就绪时拉起网站账号与有头浏览器（手动启动 noway 的语义）。"""
+        active = self._noway_active_user_count()
+        if active is not None and active > 0:
+            return True, f"{base_msg}在线账号 {active} 个。"
+        ok, trig_msg = self._start_noway_accounts()
+        if not ok:
+            if active is None:
+                return True, f"{base_msg}未能确认网站账号状态（{trig_msg}）。"
+            return False, f"{base_msg.rstrip('。')}，但{trig_msg}"
+        active2 = self._wait_noway_active_users()
+        if active2 is not None and active2 > 0:
+            return True, f"{base_msg}已启动网站账号与有头浏览器，在线账号 {active2} 个。"
+        return True, f"{base_msg}已触发启动网站账号与有头浏览器（账号正在启动中，请稍候）。"
+
+    def _start_noway_blocking(self, start_accounts: bool = False) -> tuple[bool, str]:
+        """启动 noway（调用方需持有 _noway_op_lock）。返回 (是否成功, 说明)。
+
+        start_accounts=True 仅用于用户在控制台手动点击「启动 noway」：后端就绪后
+        显式发「？启动」拉起网站账号与有头浏览器（LOCAL_TEST=true）。
+        随转发自动启动走默认 False，不自动拉起网站账号。
+        """
         running, listening, pid = self.noway_status()
         if running and listening:
+            if start_accounts:
+                return self._ensure_noway_accounts_started(
+                    f"noway 已在运行 (PID {pid})，"
+                )
             return True, f"noway 已在运行 (PID {pid})，监听端口 {NOWAY_PORT}。"
         if not running and listening:
             # 端口已被监听但认不出进程（如以其它副本/权限启动）：直接视为在运行，避免再拉起撞端口
             owner = self._find_port_owner_pid(NOWAY_PORT)
             owner_txt = f"PID {owner}" if owner else "未知进程"
+            if start_accounts:
+                return self._ensure_noway_accounts_started(
+                    f"noway 已在运行（端口 {NOWAY_PORT} 已被监听，{owner_txt}），"
+                )
             return True, (
                 f"noway 已在运行（端口 {NOWAY_PORT} 已被监听，{owner_txt}），未重复启动。"
             )
@@ -1707,6 +1799,9 @@ class WeChatBotGUI(FramelessMainWindow):
 
         env = os.environ.copy()
         env.update(NOWAY_ENV)
+        # 网站账号由控制台显式触发（手动启动）或保持不拉起（随转发自动启动），
+        # 避免 after_start 与「？启动」双触发重复拉起浏览器。
+        env["AUTO_START_ON_BOOT"] = "0"
         try:
             os.makedirs(os.path.dirname(NOWAY_STDOUT), exist_ok=True)
         except Exception as e:
@@ -1772,6 +1867,10 @@ class WeChatBotGUI(FramelessMainWindow):
             if _is_port_listening(NOWAY_PORT, timeout=0.2):
                 with self._noway_pid_lock:
                     self._cached_noway_pid = proc.pid
+                if start_accounts:
+                    return self._ensure_noway_accounts_started(
+                        f"noway 服务已启动 (PID {proc.pid})，监听端口 {NOWAY_PORT}，"
+                    )
                 return True, f"noway 服务已启动 (PID {proc.pid})，监听端口 {NOWAY_PORT}。"
             time.sleep(0.25)
 
@@ -1831,11 +1930,11 @@ class WeChatBotGUI(FramelessMainWindow):
                     msg = ("info", "请稍候", "noway 正在执行其它操作，请稍候再试。")
                 else:
                     try:
-                        ok, content = self._start_noway_blocking()
+                        ok, content = self._start_noway_blocking(start_accounts=True)
                     finally:
                         self._noway_op_lock.release()
                     if ok:
-                        if content.startswith("noway 已在运行"):
+                        if content.startswith("noway 已在运行") or content.startswith("noway 服务已在运行"):
                             msg = ("info", "noway 已在运行", content)
                         else:
                             msg = ("success", "noway 已启动", content)
