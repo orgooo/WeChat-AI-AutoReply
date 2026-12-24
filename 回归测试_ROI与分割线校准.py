@@ -1189,8 +1189,8 @@ def run_startup_notify_wechat_tests():
             "_noway_resolve_wechat_hwnd": lambda: state["hwnd"],
             "send_reply_serialized": fake_send_serialized,
             "_refresh_runtime_db_state": lambda: None,
-            "_noway_probe": lambda timeout=1.5: (False, "connection refused"),
-            "_startup_notify_text": lambda cfg, noway_ok=True, noway_err="": f"就绪状态 noway_ok={noway_ok}",
+            "_probe_noway_if_started": lambda timeout=1.5: (False, False, ""),
+            "_startup_notify_text": lambda cfg, noway_ok=True, noway_err="", noway_started=True: f"就绪状态 noway_started={noway_started} noway_ok={noway_ok}",
             "BOT_RUNTIME_STATE": {"listener_ok": True},
             "_STARTUP_NOTIFY_STATE": {
                 "sent": False, "sent_listener_ok": False, "recovery_sent": False,
@@ -1209,14 +1209,62 @@ def run_startup_notify_wechat_tests():
     assert notify_ns["_startup_notify_target"](dict(cfg, startup_notify_target="文件传输助手")) == "文件传输助手"
     assert notify_ns["_startup_notify_target"]({"whitelist": []}) == "文件传输助手"
 
-    # 13b: 直接通过真实微信发送链路发给通知对象，发送期间主扫描避让，结束后复位
+    # 13b: noway 未启动不探测 HTTP；已启动才探测可达性
+    probe_state = {"listening": False, "probe": 0, "probe_ret": (False, "connect timeout")}
+    probe_ns = extract_bot_symbols(
+        {"_probe_noway_if_started"},
+        extra_ns={
+            "_noway_port_listening": lambda timeout=0.3: probe_state["listening"],
+            "_noway_probe": lambda timeout=1.5: (
+                probe_state.__setitem__("probe", probe_state["probe"] + 1) or probe_state["probe_ret"]
+            ),
+        },
+    )
+    assert probe_ns["_probe_noway_if_started"]() == (False, False, ""), "未启动应直接返回未启动"
+    assert probe_state["probe"] == 0, "noway 未启动时不应做 HTTP 可达性探测"
+    probe_state["listening"] = True
+    assert probe_ns["_probe_noway_if_started"]() == (True, False, "connect timeout")
+    assert probe_state["probe"] == 1, "noway 已启动才应探测 HTTP 可达性"
+    probe_state["probe_ret"] = (True, "")
+    assert probe_ns["_probe_noway_if_started"]() == (True, True, "")
+
+    # 13c: 通知文本：不展示白名单；noway 未启动直接写未启动，已启动才写已连接/暂不可达
+    text_state = {
+        "listener_ok": True, "listener_error": "", "wechat_found": True,
+        "wechat_ver": "4", "wechat_iconic": False, "db_mode": "db",
+        "db_healthy": True, "db_error": "", "db_targets": ["帅帅帅帅帅啊"],
+    }
+    text_ns = extract_bot_symbols(
+        {"_startup_notify_text"},
+        extra_ns={
+            "BOT_RUNTIME_STATE": text_state,
+            "NOWAY_REPLY_LISTEN": ("127.0.0.1", 18081),
+        },
+    )
+    t = text_ns["_startup_notify_text"](cfg, noway_ok=False, noway_err="ConnectTimeout: boom", noway_started=False)
+    assert t.startswith("⚠️ 微信转发服务已启动，但暂不可发送：noway 未启动"), t
+    assert "· noway 后端：未启动" in t, t
+    assert "暂不可达" not in t and "ConnectTimeout" not in t and "后台自动重试" not in t, t
+    assert "白名单" not in t, f"启动通知不应展示白名单: {t}"
+    assert "· 读库接收：正常（帅帅帅帅帅啊）" in t, t
+    t = text_ns["_startup_notify_text"](cfg, noway_ok=True, noway_err="", noway_started=True)
+    assert t.startswith("✅ 微信转发服务已就绪，消息可以发送"), t
+    assert "· noway 后端：已连接" in t and "白名单" not in t, t
+    t = text_ns["_startup_notify_text"](cfg, noway_ok=False, noway_err="ConnectTimeout: boom", noway_started=True)
+    assert t.startswith("⚠️ 微信转发服务已启动，但暂不可发送：noway 暂不可达"), t
+    assert "· noway 后端：暂不可达（ConnectTimeout: boom，后台自动重试）" in t, t
+    assert "白名单" not in t, t
+    t = text_ns["_startup_notify_text"](dict(cfg, whitelist_mode=False), noway_ok=True, noway_started=True)
+    assert "白名单" not in t, t
+
+    # 13d: 直接通过真实微信发送链路发给通知对象，发送期间主扫描避让，结束后复位
     ok, err = notify_ns["send_startup_notify_wechat"](cfg, "✅ 微信转发服务已就绪")
     assert (ok, err) == (True, ""), (ok, err)
     assert state["calls"] == [(263954, None, None, "帅帅帅帅帅啊", "✅ 微信转发服务已就绪", 30.0)], state["calls"]
     assert state["active_during"] is True, "发送启动通知期间应置 _NOWAY_SEND_ACTIVE 让主扫描避让"
     assert notify_ns["_NOWAY_SEND_ACTIVE"][0] is False, "发送结束后必须复位 _NOWAY_SEND_ACTIVE"
 
-    # 13c: 环境阻塞 / 无窗口 / 发送失败均直接返回原因，不抛异常
+    # 13e: 环境阻塞 / 无窗口 / 发送失败均直接返回原因，不抛异常
     state["calls"].clear()
     state["env_block"] = "剪贴板被占用打不开"
     ok, err = notify_ns["send_startup_notify_wechat"](cfg, "状态")
@@ -1231,7 +1279,7 @@ def run_startup_notify_wechat_tests():
     assert ok is False and err == "微信消息发送未成功", (ok, err)
     assert notify_ns["_NOWAY_SEND_ACTIVE"][0] is False
 
-    # 13d: worker 首次窗口最小化失败 → 退避后重试成功，记录直发微信并标记 sent
+    # 13f: worker 首次窗口最小化失败 → 退避后重试成功，记录直发微信并标记 sent
     logs.clear()
     state["calls"].clear()
     state["result"] = True
@@ -1247,7 +1295,7 @@ def run_startup_notify_wechat_tests():
     assert any("发送微信消息失败（第 1 次）：微信窗口最小化，2s 后重试" in m for m in logs), logs
     assert any("已直接发送微信消息给【帅帅帅帅帅啊】（第 2 次尝试）" in m for m in logs), logs
 
-    print("[PASS] 13. 启动通知直发微信消息回归（非 noway internal-notify / 目标可配置 / 主扫描避让 / 失败退避重试）校验通过")
+    print("[PASS] 13. 启动通知直发微信消息回归（非 noway internal-notify / 未启动不探测 / 不展示白名单 / 目标可配置 / 主扫描避让 / 失败退避重试）校验通过")
 
 
 if __name__ == "__main__":

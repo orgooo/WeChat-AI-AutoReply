@@ -10,6 +10,7 @@ import io
 import ctypes
 import struct
 import queue
+import socket
 import subprocess
 import threading
 import traceback
@@ -2722,7 +2723,8 @@ def extract_pending_incoming_messages(chat_bubbles):
 # 为什么推送：noway 命令执行完直接调本机回调（POST /noway/reply），
 # 机器人不再轮询它的聊天流。
 # =============================================================================
-NOWAY_ROOT_URL = "http://127.0.0.1:6656"
+NOWAY_PORT = 6656
+NOWAY_ROOT_URL = f"http://127.0.0.1:{NOWAY_PORT}"
 NOWAY_API_BASE = NOWAY_ROOT_URL + "/api/chat"
 NOWAY_BEARER = "test-chat-token"
 # 运维端点 /api/ops/* 用的是 AUTH_TOKEN（不是聊天用的 CHAT_TOKEN）。
@@ -3229,6 +3231,26 @@ def _noway_probe(timeout=1.5):
         return False, f"{type(e).__name__}: {e}"
 
 
+def _noway_port_listening(timeout=0.3):
+    """只做 TCP 连接探测：判断本地 noway 后端是否已启动（端口在监听）。"""
+    try:
+        with socket.create_connection(("127.0.0.1", NOWAY_PORT), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _probe_noway_if_started(timeout=1.5):
+    """noway 未启动时直接返回未启动，不做 HTTP 可达性探测；已启动才探测是否可达。
+
+    返回 (started, ok, err)。
+    """
+    if not _noway_port_listening():
+        return False, False, ""
+    ok, err = _noway_probe(timeout=timeout)
+    return True, ok, err
+
+
 def _update_wechat_state(hwnd, ver):
     iconic = False
     if hwnd:
@@ -3269,7 +3291,7 @@ def _refresh_runtime_db_state():
         pass
 
 
-def _startup_notify_text(cfg, noway_ok=True, noway_err=""):
+def _startup_notify_text(cfg, noway_ok=True, noway_err="", noway_started=True):
     st = BOT_RUNTIME_STATE
     listener_ok = bool(st.get("listener_ok"))
     wechat_found = bool(st.get("wechat_found"))
@@ -3277,14 +3299,6 @@ def _startup_notify_text(cfg, noway_ok=True, noway_err=""):
     db_mode = str(st.get("db_mode") or "unknown")
     db_healthy = bool(st.get("db_healthy"))
     db_error = str(st.get("db_error") or "")
-    try:
-        whitelist = [str(w).strip() for w in (cfg.get("whitelist") or []) if str(w).strip()]
-    except Exception:
-        whitelist = []
-    try:
-        whitelist_mode = bool(cfg.get("whitelist_mode", True))
-    except Exception:
-        whitelist_mode = True
 
     problems = []
     if not listener_ok:
@@ -3293,7 +3307,9 @@ def _startup_notify_text(cfg, noway_ok=True, noway_err=""):
         problems.append("未检测到微信窗口")
     elif wechat_iconic:
         problems.append("微信窗口已最小化（转发暂停）")
-    if not noway_ok:
+    if not noway_started:
+        problems.append("noway 未启动")
+    elif not noway_ok:
         problems.append("noway 暂不可达")
 
     lines = []
@@ -3316,9 +3332,9 @@ def _startup_notify_text(cfg, noway_ok=True, noway_err=""):
         lines.append("· 微信窗口：未检测到（请先登录并打开微信）")
 
     if db_mode == "db" and db_healthy:
-        targets = st.get("db_targets") or whitelist
-        tgt_txt = "、".join(str(t) for t in list(targets)[:3]) if targets else "白名单好友"
-        lines.append(f"· 读库接收：正常（{tgt_txt}）")
+        targets = st.get("db_targets") or []
+        tgt_txt = "、".join(str(t) for t in list(targets)[:3])
+        lines.append(f"· 读库接收：正常（{tgt_txt}）" if tgt_txt else "· 读库接收：正常")
     elif db_mode == "disabled":
         lines.append("· 读库接收：已关闭，使用界面 OCR 监听")
     elif db_mode == "unavailable":
@@ -3329,16 +3345,12 @@ def _startup_notify_text(cfg, noway_ok=True, noway_err=""):
         reason = db_error or "暂未连接成功"
         lines.append(f"· 读库接收：降级为界面 OCR（{reason}，后台自动重试）")
 
-    if noway_ok:
+    if not noway_started:
+        lines.append("· noway 后端：未启动")
+    elif noway_ok:
         lines.append("· noway 后端：已连接")
     else:
         lines.append(f"· noway 后端：暂不可达（{noway_err or '连接失败'}，后台自动重试）")
-
-    if whitelist_mode:
-        wl_txt = "、".join(whitelist) if whitelist else "未配置（空）"
-        lines.append(f"· 白名单：{wl_txt}")
-    else:
-        lines.append("· 白名单模式：已关闭（按黑名单过滤）")
     return "\n".join(lines)
 
 
@@ -3403,8 +3415,10 @@ def _startup_notify_worker(cfg):
         attempts += 1
         _STARTUP_NOTIFY_STATE["attempts"] = attempts
         _refresh_runtime_db_state()
-        noway_ok, noway_err = _noway_probe(timeout=1.5)
-        text = _startup_notify_text(cfg, noway_ok=noway_ok, noway_err=noway_err)
+        noway_started, noway_ok, noway_err = _probe_noway_if_started(timeout=1.5)
+        text = _startup_notify_text(
+            cfg, noway_ok=noway_ok, noway_err=noway_err, noway_started=noway_started
+        )
         target = _startup_notify_target(cfg)
         ok, err = send_startup_notify_wechat(cfg, text)
         if ok:
@@ -3432,8 +3446,10 @@ def _send_listener_recovered_notice():
     try:
         cfg = load_config()
         _refresh_runtime_db_state()
-        noway_ok, noway_err = _noway_probe(timeout=1.5)
-        text = _startup_notify_text(cfg, noway_ok=noway_ok, noway_err=noway_err)
+        noway_started, noway_ok, noway_err = _probe_noway_if_started(timeout=1.5)
+        text = _startup_notify_text(
+            cfg, noway_ok=noway_ok, noway_err=noway_err, noway_started=noway_started
+        )
         target = _startup_notify_target(cfg)
         ok, err = send_startup_notify_wechat(cfg, text)
         if ok:
