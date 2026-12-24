@@ -823,6 +823,12 @@ def _find_horizontal_divider(arr_rgb, x_min, x_max, y_min, y_max, fallback_y, pi
         return None
 
     if pick_last:
+        # 只认接近整条横贯的 1px 分割线：微信 4.x 首条气泡顶边也可能落入顶栏搜索区间，
+        # 但它只横跨部分聊天区（实测 continuity≈0.74、std≈19），不能当顶栏下边界，
+        # 否则 header_h 偏大 → 顶栏 ROI 混入会话列表时间戳、侧栏 ROI 又裁掉首行昵称。
+        strict = valid & (continuity >= 0.86) & (row_std <= 15.0)
+        if np.any(strict):
+            valid = strict
         return int(y_min + int(np.where(valid)[0].max()))
 
     ys = np.arange(y_min, y_max + 1, dtype=np.float32)
@@ -993,7 +999,8 @@ def get_wechat_roi_boxes(layout):
     input_h = int(layout["input_h"])
 
     header_box = (
-        max(0, chat_start_x - 30),
+        # 顶栏标题只取聊天区内部：chat_start_x 左侧属于会话列表（时间戳会落在顶栏高度内）
+        max(0, chat_start_x),
         0,
         min(W, chat_start_x + int(0.80 * (W - chat_start_x))),
         min(H, header_h + 15),
@@ -2216,8 +2223,9 @@ def extract_active_chat_title(res, layout):
         cy = (b[0][1] + b[2][1]) / 2.0
         t_clean = txt.strip()
         
-        # 限制在顶栏非按钮区域（放宽至 0.78 以完整捕获长群名末尾的 (人数)，同时排除右上角窗口按钮）
-        if (chat_start_x - 30) <= cx <= (chat_start_x + int(0.78 * (total_w - chat_start_x))) and cy <= header_h:
+        # 限制在聊天区顶栏非按钮区域（放宽至 0.78 以完整捕获长群名末尾的 (人数)，同时排除右上角窗口按钮）
+        # 左边界严格卡在 chat_start_x：会话列表时间戳/预览在视觉上可能与顶栏同高，绝不混入标题
+        if chat_start_x <= cx <= (chat_start_x + int(0.78 * (total_w - chat_start_x))) and cy <= header_h:
             if t_clean in ["最小化", "最大化", "关闭", "设置", "聊天信息", "搜索", "表情", "发送", "文件", "截图", "语音聊天", "视频聊天", "…", "...", "口", "-", "x", "X"]:
                 continue
             title_candidates.append((cx, t_clean))

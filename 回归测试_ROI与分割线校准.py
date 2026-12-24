@@ -261,6 +261,24 @@ def run_all_tests():
     assert abs(lay1["input_h"] - 240) <= 2, f"input_h 偏差: {lay1}"
     print(f"[PASS] 1. 浅色拖拽分隔条全校准通过: {lay1}")
 
+    # 1b. 顶栏下边界必须取完整横贯分割线：首条气泡顶边只覆盖部分宽度，不能当 header_h
+    arr_div = np.full((800, 1200, 3), 250, dtype=np.uint8)
+    arr_div[72, 400:1200, :] = 218       # 真实顶栏下边界（横贯聊天区）
+    arr_div[100, 400:1000, :] = 215      # 首条气泡顶边（仅覆盖约 73% 聊天区，旧逻辑会误选它）
+    lay_div = compute_wechat_layout(1200, 800, arr_div)
+    assert abs(lay_div["header_h"] - 72) <= 2, f"header_h 被气泡顶边带偏: {lay_div}"
+    rois_div = get_wechat_roi_boxes(lay_div)
+    assert rois_div["header"][0] == lay_div["chat_start_x"], f"顶栏 ROI 不得跨入会话列表: {rois_div['header']}"
+    # 会话列表时间戳（cx < chat_start_x）绝不能混进顶栏标题
+    fake_hdr = [
+        ([[lay_div["chat_start_x"] - 20, 95], [lay_div["chat_start_x"] + 5, 95],
+          [lay_div["chat_start_x"] + 5, 115], [lay_div["chat_start_x"] - 20, 115]], "15:09", 0.95),
+        ([[lay_div["chat_start_x"] + 40, 40], [lay_div["chat_start_x"] + 140, 40],
+          [lay_div["chat_start_x"] + 140, 60], [lay_div["chat_start_x"] + 40, 60]], "帅帅帅帅帅啊", 0.95),
+    ]
+    assert extract_active_chat_title(fake_hdr, lay_div) == "帅帅帅帅帅啊", "时间戳混入顶栏标题"
+    print(f"[PASS] 1b. 顶栏下边界抗气泡顶边干扰 & 顶栏 ROI 不跨会话列表校验通过: header_h={lay_div['header_h']}")
+
     # 2. 深色主题 + 200% DPI 2032x1378（突破旧版 input_h=220 硬上限 & 耗时测试）
     img2 = build_synthetic_wechat_ui(2032, 1378, sidebar_w=114, chat_start_x=490, header_h=126, input_h=330, dark=True)
     arr2 = np.array(img2)
