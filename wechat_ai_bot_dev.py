@@ -10,6 +10,7 @@ import io
 import ctypes
 import struct
 import queue
+import subprocess
 import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -272,9 +273,297 @@ def init_ocr_wide():
     except Exception:
         return ocr_engine
 
-# Initialize local neural network OCR engine
-ocr_engine = init_ocr()
-ocr_engine_wide = init_ocr_wide()
+class _PaddleOCRVLEngineProxy:
+    """PaddleOCR-VL-1.8 客户端适配器：对接本机 .venv_paddleocr 后台推理 worker（127.0.0.1 回环 IPC）。
+
+    对外暴露与 RapidOCR 一致的 `__call__(inp, use_cls=False) -> (res_list, elapse)`，
+    res_list 元素为 [四点坐标框, 文本, float置信度]，因此 ocr_header / ocr_sidebar / reocr_box
+    等所有调用 `_ocr_engine_call` 的位置零改动即可切换。
+    带超时熔断回退：连续异常自动回退本地 RapidOCR，避免 VLM 慢推理拖死实时扫描主循环。
+    """
+
+    _accepts_pil = True  # 标记：_ocr_engine_call 直接传 PIL，不必转 RGB ndarray 再转回（省一次整图拷贝）
+
+    def __init__(self, port=18099, timeout=30.0, auto_spawn=True, model_dir="", worker_script="", venv_python="", cpu_threads=4, llama_port=8118, ngl=99, device="Vulkan1", max_new_tokens=1024):
+        self.port = int(port)
+        self.timeout = float(timeout)
+        self.auto_spawn = bool(auto_spawn)
+        self.model_dir = str(model_dir or "")
+        self.worker_script = str(worker_script or "")
+        self.venv_python = str(venv_python or "")
+        self.cpu_threads = int(cpu_threads or 4)
+        self.llama_port = int(llama_port or 8118)
+        self.ngl = int(ngl if ngl is not None else 99)
+        self.device = str(device or "")
+        self.max_new_tokens = int(max_new_tokens or 1024)
+        self._http = requests.Session()
+        self._http.trust_env = False  # 回环 IPC 强制直连，绝不走系统/沙箱代理
+        self._spawn_lock = threading.Lock()
+        self._last_spawn = 0.0
+        self._fail_streak = 0
+        self._disabled_until = 0.0
+        self._fallback = None
+        self._fallback_lock = threading.Lock()
+        self._last_warn = 0.0
+        # 完全相同像素的 ROI 再次识别直接命中本机缓存（贪心解码结果确定，零精度损失）：
+        # 跳过 PNG 编码 + HTTP + 模型推理，重复气泡/输入框/表情气泡在后续扫描中 ~0ms 返回
+        self._result_cache = OrderedDict()
+        self._result_cache_max = 48
+        self._result_cache_lock = threading.Lock()
+
+    @staticmethod
+    def _clone_items(items):
+        return [([list(pt) for pt in box], str(txt), float(sc)) for box, txt, sc in (items or [])]
+
+    def _cache_get(self, key):
+        with self._result_cache_lock:
+            hit = self._result_cache.get(key)
+            if hit is None:
+                return None
+            self._result_cache.move_to_end(key)
+            return hit
+
+    def _cache_put(self, key, items):
+        snap = self._clone_items(items)
+        with self._result_cache_lock:
+            self._result_cache[key] = snap
+            self._result_cache.move_to_end(key)
+            while len(self._result_cache) > self._result_cache_max:
+                self._result_cache.popitem(last=False)
+
+    def _log_warn(self, msg):
+        now = time.monotonic()
+        if now - self._last_warn >= 10.0:
+            self._last_warn = now
+            try:
+                log(msg)
+            except Exception:
+                pass
+
+    def _get_fallback(self):
+        with self._fallback_lock:
+            if self._fallback is None:
+                self._fallback = _init_local_rapid_ocr()
+            return self._fallback
+
+    def _fallback_run(self, inp, use_cls=False):
+        fb = self._get_fallback()
+        if fb is None:
+            return ([], 0.0)
+        try:
+            arr = np.array(inp.convert("RGB")) if hasattr(inp, "convert") else inp
+            try:
+                res, el = fb(arr, use_cls=use_cls)
+            except TypeError:
+                res, el = fb(arr)
+            return (res or [], el if isinstance(el, (int, float)) else 0.0)
+        except Exception as e:
+            self._log_warn(f"⚠️ [OCR兜底] 本地 RapidOCR 兜底异常: {e}")
+            return ([], 0.0)
+
+    def _candidate_roots(self):
+        roots = []
+        if getattr(sys, "frozen", False):
+            roots.append(os.path.dirname(sys.executable))
+        roots.append(BASE_DIR)
+        try:
+            roots.append(os.path.dirname(os.path.abspath(__file__)))
+        except Exception:
+            pass
+        roots.append(r"C:\code\WeChat-AI-AutoReply")
+        out = []
+        for r in roots:
+            if r and r not in out:
+                out.append(r)
+        return out
+
+    def _resolve_worker_paths(self):
+        script = self.worker_script
+        pyw = self.venv_python
+        for root in self._candidate_roots():
+            if not script:
+                cand = os.path.join(root, "paddle_vl_ocr_worker.py")
+                if os.path.isfile(cand):
+                    script = cand
+            if not pyw:
+                cand = os.path.join(root, ".venv_paddleocr", "Scripts", "python.exe")
+                if os.path.isfile(cand):
+                    pyw = cand
+        return pyw, script
+
+    def _ensure_worker(self):
+        if not self.auto_spawn:
+            return
+        now = time.monotonic()
+        if now - self._last_spawn < 25.0:
+            return
+        with self._spawn_lock:
+            if now - self._last_spawn < 25.0:
+                return
+            self._last_spawn = now
+        pyw, script = self._resolve_worker_paths()
+        if not pyw or not script:
+            self._log_warn("⚠️ [PaddleOCR-VL] 未找到 .venv_paddleocr 解释器或 worker 脚本，使用 RapidOCR 兜底")
+            return
+        try:
+            log_dir = os.path.dirname(os.path.abspath(LOG_FILE)) if "LOG_FILE" in globals() else self._candidate_roots()[0]
+            os.makedirs(log_dir, exist_ok=True)
+            lf = open(os.path.join(log_dir, "paddle_vl_worker.log"), "ab")
+            cmd = [
+                pyw, script, "--port", str(self.port),
+                "--llama-port", str(self.llama_port),
+                "--ngl", str(self.ngl),
+                "--max-new-tokens", str(self.max_new_tokens),
+            ]
+            if self.device:
+                cmd += ["--device", self.device]
+            if self.model_dir:
+                cmd += ["--model-dir", self.model_dir]
+            subprocess.Popen(
+                cmd,
+                cwd=os.path.dirname(script),
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=lf,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            )
+            self._log_warn(f"🚀 [PaddleOCR-VL] 已自动拉起本地 PaddleOCR-VL-1.8 推理 worker（端口 {self.port}）")
+        except Exception as e:
+            self._log_warn(f"⚠️ [PaddleOCR-VL] 自动拉起 worker 失败: {e}")
+
+    def is_ready(self):
+        try:
+            r = self._http.get(f"http://127.0.0.1:{self.port}/health", timeout=1.0)
+            if r.status_code == 200:
+                j = r.json()
+                return bool(j.get("ready")), str(j.get("error") or "")
+        except Exception:
+            pass
+        return False, ""
+
+    def warmup(self, timeout=180):
+        """等待 worker 加载完成（用于启动自检或切换前预检）。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            ready, err = self.is_ready()
+            if ready:
+                return True, ""
+            if err:
+                return False, err
+            self._ensure_worker()
+            time.sleep(2.0)
+        return False, "worker 就绪等待超时"
+
+    def __call__(self, inp, use_cls=False):
+        t_start = time.monotonic()
+        if time.monotonic() < self._disabled_until:
+            return self._fallback_run(inp, use_cls)
+        try:
+            from PIL import Image as _PILImage
+            if isinstance(inp, _PILImage.Image):
+                im = inp.convert("RGB") if inp.mode != "RGB" else inp
+            elif isinstance(inp, np.ndarray):
+                im = _PILImage.fromarray(inp).convert("RGB")
+            else:
+                raise ValueError(f"不支持的输入类型 {type(inp)}")
+            w0, h0 = im.size
+            if w0 < 4 or h0 < 4:
+                return ([], 0.0)
+            # 像素级精确指纹：同一 ROI 像素完全一致 => OCR 结果必然一致，可安全缓存复用
+            cache_key = (w0, h0, hashlib.blake2b(im.tobytes(), digest_size=16).digest())
+            cached = self._cache_get(cache_key)
+            if cached is not None:
+                self._fail_streak = 0
+                return self._clone_items(cached), round(time.monotonic() - t_start, 4)
+            buf = io.BytesIO()
+            # compress_level=1 与默认 6 像素完全一致（无损），编码速度更快
+            im.save(buf, format="PNG", compress_level=1)
+            png_bytes = buf.getvalue()
+            if not png_bytes:
+                return self._fallback_run(inp, use_cls)
+            r = self._http.post(
+                f"http://127.0.0.1:{self.port}/ocr",
+                params={"mode": "spotting"},
+                data=png_bytes,
+                headers={"Content-Type": "application/octet-stream"},
+                timeout=self.timeout,
+            )
+            if r.status_code == 200:
+                j = r.json()
+                if j.get("ok"):
+                    out = []
+                    for item in j.get("items") or []:
+                        if isinstance(item, (list, tuple)) and len(item) >= 3:
+                            out.append((item[0], str(item[1]), float(item[2])))
+                    self._fail_streak = 0
+                    self._cache_put(cache_key, out)
+                    el = j.get("elapsed")
+                    return self._clone_items(out), (float(el) if isinstance(el, (int, float)) else 0.0)
+            self._fail_streak += 1
+            if r.status_code == 503:
+                # 模型仍在加载中，尝试拉起后走兜底，不触发熔断
+                self._ensure_worker()
+            elif self._fail_streak >= 2:
+                self._disabled_until = time.monotonic() + 60.0
+                self._log_warn("⚠️ [PaddleOCR-VL] 连续超时/失败，熔断 60s 回退本地 RapidOCR（不影响实时收发）")
+        except Exception as e:
+            self._fail_streak += 1
+            self._ensure_worker()
+            if self._fail_streak >= 2:
+                self._disabled_until = time.monotonic() + 60.0
+                self._log_warn(f"⚠️ [PaddleOCR-VL] 请求异常({type(e).__name__})，熔断 60s 回退本地 RapidOCR")
+            else:
+                self._log_warn(f"⚠️ [PaddleOCR-VL] 单次请求失败({type(e).__name__})，本次先用 RapidOCR 兜底")
+        return self._fallback_run(inp, use_cls)
+
+
+def _init_local_rapid_ocr():
+    paths = _resolve_ocr_model_paths()
+    if paths:
+        try:
+            return RapidOCR(det_model_path=paths[0], cls_model_path=paths[1], rec_model_path=paths[2], **_OCR_THREAD_KWARGS)
+        except Exception:
+            pass
+    return RapidOCR(**_OCR_THREAD_KWARGS)
+
+
+def _read_config_ocr_backend():
+    """在 load_config 定义之前读取 OCR 后端配置（模块导入阶段用）。"""
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8-sig") as f:
+            cfg = json.load(f)
+        if isinstance(cfg, dict):
+            return str(cfg.get("ocr_backend") or "rapidocr").strip().lower(), cfg
+    except Exception:
+        pass
+    return "rapidocr", {}
+
+
+# Initialize OCR engine: 支持 rapidocr（默认）或 paddleocr_vl（PaddleOCR-VL-1.8 本地 worker）
+_BACKEND_NAME, _BACKEND_CFG = _read_config_ocr_backend()
+ocr_engine = None
+ocr_engine_wide = None
+_rapid_main_cache = None
+if _BACKEND_NAME in ("paddleocr_vl", "paddleocr-vl", "paddleocr_vl_1.8"):
+    _vl_cfg = _BACKEND_CFG.get("paddleocr_vl") if isinstance(_BACKEND_CFG.get("paddleocr_vl"), dict) else {}
+    _vl_engine = _PaddleOCRVLEngineProxy(
+        port=int(_vl_cfg.get("port", 18099)),
+        timeout=float(_vl_cfg.get("timeout_seconds", 30.0)),
+        auto_spawn=bool(_vl_cfg.get("auto_spawn", True)),
+        model_dir=str(_vl_cfg.get("model_dir") or ""),
+        worker_script=str(_vl_cfg.get("worker_script") or ""),
+        venv_python=str(_vl_cfg.get("venv_python") or ""),
+        cpu_threads=int(_vl_cfg.get("cpu_threads", 4)),
+        llama_port=int(_vl_cfg.get("llama_port", 8118)),
+        ngl=int(_vl_cfg.get("ngl", 99)),
+        device=str(_vl_cfg.get("device") or "Vulkan1"),
+        max_new_tokens=int(_vl_cfg.get("max_new_tokens", 1024)),
+    )
+    ocr_engine = _vl_engine
+    ocr_engine_wide = _vl_engine
+else:
+    ocr_engine = init_ocr()
+    ocr_engine_wide = init_ocr_wide()
 
 # =============================================================================
 # 2. CONFIGURATION & STATE MANAGEMENT
@@ -316,6 +605,8 @@ def reset_scan_caches(chat_only=False):
     global LAST_CHAT_HASH, LAST_SIDEBAR_HASH, LAST_HEADER_HASH, LAST_FULL_SCAN_TIME
     global LAST_HEADER_OCR, LAST_SIDEBAR_OCR, LAST_CHAT_OCR
     global LAST_PARSED_CHAT_KEY, LAST_PARSED_CHAT_BUBBLES
+    global _HEADER_OCR_CACHE
+    _HEADER_OCR_CACHE = None
     LAST_CHAT_HASH = None
     LAST_CHAT_OCR = None
     LAST_PARSED_CHAT_KEY = None
@@ -765,7 +1056,7 @@ _OCR_LINE_REFINE_MAX_W = 1400
 _OCR_LINE_REFINE_MIN_CONF = 0.92  # 低于此置信度的行触发整行放大重识别
 _HEADER_OCR_SCALE = 2.0      # 顶栏标题放大倍数（重复字更稳）
 _HEADER_MAX_W = 1600         # 顶栏放大后宽度上限
-_SIDEBAR_OCR_SCALE = 1.25    # 侧栏会话列表放大倍数（1x 已可识别，1.25x 兼顾选中行准确率与耗时）
+_SIDEBAR_OCR_SCALE = 1.5     # 侧栏会话列表放大倍数（配合 PP-OCRv4 昵称识别更稳）
 _SIDEBAR_MAX_W = 1400
 # emoji 像素判定（彩色表情：高饱和彩色像素，区别于纯文字与气泡底色）
 _EMOJI_MIN_PIXELS = 25
@@ -774,16 +1065,53 @@ _EMOJI_LUM_MAX = 235
 _EMOJI_MAX_SPAN = 64   # emoji 彩色像素集中范围；横跨上百像素的是图片/表情包缩略图，不算 emoji
 
 
+def _is_paddle_vl_backend():
+    return str(globals().get("_BACKEND_NAME") or "").strip().lower() in (
+        "paddleocr_vl", "paddleocr-vl", "paddleocr_vl_1.8"
+    )
+
+
 def _ocr_engine_call(roi_in, engine=None):
-    """统一 OCR 调用入口：固定 use_cls=False（聊天文字永远是水平的，跳过方向分类明显提速）。"""
+    """统一 OCR 调用入口：固定 use_cls=False（聊天文字永远是水平的，跳过方向分类明显提速）。
+
+    rapidocr_onnxruntime 1.2.3 只接受 str/ndarray/bytes/Path（直接传 PIL 会抛 LoadImageError），
+    且返回的置信度是字符串；这里统一转成 RGB ndarray 并把结果规范为 (box, str, float)。
+    """
     runner = engine if engine is not None else ocr_engine
     if runner is None:
         return []
     try:
-        res_raw, _ = runner(roi_in, use_cls=False)
-    except TypeError:
-        res_raw, _ = runner(roi_in)
-    return res_raw or []
+        if getattr(runner, "_accepts_pil", False) or hasattr(runner, "__code__"):
+            # PaddleOCR-VL worker 代理直接接受 PIL：避免 RGB ndarray 往返拷贝；
+            # 单测/自定义 Python OCR 回调也按原约定直接接收 PIL ROI
+            inp = roi_in
+        else:
+            inp = np.array(roi_in.convert("RGB")) if hasattr(roi_in, "convert") else roi_in
+        try:
+            res_raw, _ = runner(inp, use_cls=False)
+        except TypeError:
+            res_raw, _ = runner(inp)
+    except Exception:
+        # 部分外部传入的真实 RapidOCR 实例遇到 PIL 会抛 LoadImageError，转 ndarray 兜底重试一次
+        if hasattr(roi_in, "convert"):
+            try:
+                arr_in = np.array(roi_in.convert("RGB"))
+                try:
+                    res_raw, _ = runner(arr_in, use_cls=False)
+                except TypeError:
+                    res_raw, _ = runner(arr_in)
+            except Exception:
+                return []
+        else:
+            return []
+    out = []
+    for item in (res_raw or []):
+        try:
+            if isinstance(item, (list, tuple)) and len(item) >= 3:
+                out.append((item[0], str(item[1]), float(item[2])))
+        except Exception:
+            continue
+    return out
 
 
 def reocr_box(img, box, scale=_OCR_REOCR_SCALE, engine=None):
@@ -792,6 +1120,9 @@ def reocr_box(img, box, scale=_OCR_REOCR_SCALE, engine=None):
     返回 (text, confidence) 或 None。
     """
     if img is None or not box:
+        return None
+    # PaddleOCR-VL-1.8 单次识别精度足够，跳过针对小模型短文本的二次放大重识别，避免每次多耗数秒
+    if engine is None and _is_paddle_vl_backend():
         return None
     W, H = img.size
     xs = [float(pt[0]) for pt in box]
@@ -825,6 +1156,8 @@ _CJK_CHAR_RE = re.compile(r'[\u4e00-\u9fff]')
 _ASCII_ALNUM_RE = re.compile(r'[A-Za-z0-9]')
 _ASCII_LETTER_RE = re.compile(r'[A-Za-z]')
 _REPEAT_ALNUM_RE = re.compile(r'([A-Za-z0-9])\1\1')
+# 中英文之间完全没有空格/标点分隔（如 "Hello世界"）：VLM 整窗识别最易丢失的空格形态
+_CJK_ASCII_ADJ_RE = re.compile(r'(?:[\u4e00-\u9fff][A-Za-z]|[A-Za-z][\u4e00-\u9fff])')
 
 
 def _normalize_ocr_text(text):
@@ -953,6 +1286,10 @@ def _needs_ocr_line_refine(text, conf):
     except Exception:
         pass
     if _CJK_CHAR_RE.search(text) and _ASCII_LETTER_RE.search(text):
+        # PaddleOCR-VL-1.8：已带合理空格/标点分隔的中英混排整窗识别本就准确，
+        # 仅对「中英文紧贴」这种易丢空格的形态做 2x 整行重识别，省掉每次 ~1.3s 的无效 VLM 调用
+        if _is_paddle_vl_backend():
+            return bool(_CJK_ASCII_ADJ_RE.search(text))
         return True
     if _REPEAT_ALNUM_RE.search(text):
         return True
@@ -2570,6 +2907,28 @@ def _db_expect_outgoing(target, text, since_cursor):
             rx.expect_outgoing(target, text, since_cursor)
     except Exception:
         pass
+
+
+def _db_capture_outgoing_snap(target):
+    """抓取发送前各会话表游标快照，供同步读库验收（文字 local_type=1 / 图片 local_type=3）。"""
+    rx = DB_RECEIVER
+    try:
+        if rx is not None and rx.can_verify_outgoing(target):
+            return rx.capture_outgoing_snapshot(target)
+    except Exception:
+        pass
+    return None
+
+
+def _db_sync_verify(target, kind, text, snap, timeout=2.8):
+    """同步读库确认刚发的消息真实入库；离屏/遮挡导致抓图失真时不靠像素瞎猜。"""
+    rx = DB_RECEIVER
+    if rx is None or not snap:
+        return {"status": "unavailable"}
+    try:
+        return rx.wait_outgoing(target, kind, text if kind != "image" else None, snap, timeout=timeout)
+    except Exception:
+        return {"status": "unavailable"}
 
 
 def init_db_receiver(cfg):
@@ -4394,7 +4753,7 @@ def verify_chat_area_changed(img_pre, img_post, layout):
         return "UNCERTAIN"
 
 
-def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None, verify_out=None):
+def _send_reply_instant_impl(hwnd, rect, layout, target, final_reply, image_path=None, verify_out=None):
     """
     稳健消息直达引擎（遮挡/浏览器全屏/微信后台也能发，0 弹窗 0 物理鼠标移动）：
     1. 任何操作前先记住用户原前台窗口，确保发送后能完整还原
@@ -4498,12 +4857,24 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None,
     send_unverified = False
     success_mode = ""
     max_attempts = PHOTO_MAX_ATTEMPTS
+    verify_snap = _db_capture_outgoing_snap(target)
 
     for attempt in range(1, max_attempts + 1):
-        # 第 1 次走后台遮挡直达，第 2 次起自动切前台提权兜底（文字/照片都多给前台重试次数）
-        # 锁屏时前台通道不可能成功：直接不发，省掉几十秒空转（后台通道不受影响）。
+        # 第 2 次起先查库：上一轮若其实已发出只是像素未确认，直接判成功返回，绝不重复补发。
+        if attempt > 1 and verify_snap is not None:
+            early_db = _db_sync_verify(target, "image" if image_path else "text", final_reply, verify_snap, timeout=0.5)
+            if early_db.get("status") == "ok":
+                send_success = True
+                send_unverified = False
+                success_mode = "background"
+                log(f"✅ [读库验收通过] 重试前已确认上一轮已入库，无需补发【{target}】(local_id={early_db.get('entry', {}).get('local_id')})")
+                break
+        # 单行纯文字第 1 次走 WM_CHAR 后台直达（不用剪贴板，零丢 Ctrl 风险）；
+        # 多行文字与照片直接走前台 keybd_event Ctrl+V——后台 PostMessage 的 Ctrl+V 实测会丢 Ctrl
+        # 把字面量 V 发出去（local_id=138/144/147 实证），前台真实键盘状态则 100% 粘贴成功。
+        use_wmchar = (not image_path) and ("\n" not in str(final_reply))
         desktop_ok = desktop_interactive()
-        use_foreground = (attempt > 1) and desktop_ok
+        use_foreground = desktop_ok and (attempt > 1 or not use_wmchar)
         if attempt > 1 and not desktop_ok:
             log(f"⚠️ [锁屏/无可交互桌面] 第 {attempt} 次尝试跳过前台提权（SetForegroundWindow 必然失败），只走后台通道")
         pre_send_box_px = None
@@ -4568,9 +4939,9 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None,
             #   通道 1（仅纯文字单行消息）：WM_CHAR 逐字符直接注入——完全绕开剪贴板与 Ctrl
             #     修饰键，从机制上消灭「丢 Ctrl 只键入字面量 v」整类高频故障；
             #   通道 2：剪贴板 + Ctrl+V（多行文本 / 照片必需，也作为 WM_CHAR 未生效的兜底）。
-            use_wmchar = (not image_path) and ("\n" not in str(final_reply))
             bg_ok = False
-            for bg_try in (1, 2):
+            # 非锁屏可交互桌面下只走 WM_CHAR，不再用后台 Ctrl+V 兜底（失败交给下一轮前台 keybd_event）
+            for bg_try in ((1,) if (use_wmchar or not desktop_ok) else ()):
                 if bg_try == 1 and use_wmchar:
                     if not _inject_text_wmchar(hwnd, str(final_reply)):
                         cleared_inj = clear_input_box_residue(hwnd, cur_layout, allow_foreground=False)
@@ -4662,9 +5033,15 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None,
             post_click_client_point(hwnd, input_safe_x, input_safe_y)
             time.sleep(0.03)
 
-            # 二次复验前台归属
+            # 二次复验前台归属：离屏/遮挡下 Qt 偶发未保持激活，先补一次激活再复验，仍不行才熔断
             if user32.GetForegroundWindow() != hwnd:
-                log(f"🚫 [安全熔断(尝试 {attempt}/{max_attempts})] 点击输入框时光标脱失，终止击键！")
+                time.sleep(0.08)
+                activate_wechat(hwnd)
+                time.sleep(0.05)
+                post_click_client_point(hwnd, input_safe_x, input_safe_y)
+                time.sleep(0.04)
+            if user32.GetForegroundWindow() != hwnd:
+                log(f"🚫 [安全熔断(尝试 {attempt}/{max_attempts})] 点击输入框后焦点仍不在微信（当前前台 HWND={user32.GetForegroundWindow()}），终止击键！")
                 restore_user_foreground(user_orig_hwnd, hwnd)
                 continue
 
@@ -4741,6 +5118,31 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None,
         #    清空（像素墨迹判定）——清空即认为已发出，实际内容以读库核对（_db_expect_outgoing）为准；
         #    照片：无读库文本可核对，保留聊天区像素变化验收防重复发图。
         time.sleep(0.08)
+        # 读库优先验收：文字与照片都以「微信数据库真实入库」为准；离屏/遮挡时像素验收仅作兜底。
+        if verify_snap is not None:
+            db_v = _db_sync_verify(target, "image" if image_path else "text", final_reply, verify_snap, timeout=2.8)
+            if db_v.get("status") == "ok":
+                send_success = True
+                send_unverified = False
+                success_mode = "foreground" if use_foreground else "background"
+                if verify_out is not None:
+                    verify_out["verified"] = True
+                log(f"✅ [读库验收通过] 已在微信数据库确认{'照片' if image_path else '文字'}真实入库【{target}】(耗时 {db_v.get('elapsed', 0):.3f}s, local_id={db_v.get('entry', {}).get('local_id')})")
+                restore_user_foreground(user_orig_hwnd, hwnd)
+                break
+            if db_v.get("status") == "misdirected":
+                log(f"🚫 [安全熔断-读库发现串发] 消息出现在其他会话表而非【{target}】，立即终止重试以防重复串发！")
+                restore_user_foreground(user_orig_hwnd, hwnd)
+                restore_clipboard(clip_snap, retries=2, delay=0.03)
+                return False
+            # 读库超时绝不能再用「输入框已清空」当成功——Ctrl+V 丢 Ctrl 键入的 'V' 被 Enter 发出后，
+            # 输入框同样会变空（实测 local_id=144 把字面量 V 发给了好友却报后台成功）。
+            # 直接交给下一轮前台 keybd_event 兜底；下一轮开头的 early_db 检查会兜住迟到的入库防重发。
+            unexpected = db_v.get("unexpected_target_text")
+            extra = f"，目标会话出现非预期内容「{str(unexpected)[:30]}」" if unexpected else ""
+            log(f"⚠️ [读库验收未确认(尝试 {attempt}/{max_attempts})] {db_v.get('elapsed', 0):.1f}s 内未查到预期入库内容{extra}，跳过像素判定并切换下一通道重试...")
+            restore_user_foreground(user_orig_hwnd, hwnd)
+            continue
         img_post, _, _ = grab_wechat_window(hwnd)
         restore_user_foreground(user_orig_hwnd, hwnd)
 
@@ -4888,6 +5290,52 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None,
         pause_noway("微信发送失败")
 
     return send_success
+
+def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None, verify_out=None):
+    """离屏窗口兜底包装：窗口完全/大部移出虚拟屏幕时 PrintWindow 像素不刷新（抓到的永远是旧帧），
+    导致输入框残留/落框/清空三个像素门全部失真。这里在「大部分不可见」时用 SWP_NOACTIVATE
+    临时把窗口挪回虚拟屏幕内执行原发送流程，finally 恢复原离屏坐标（不激活、不抢前台）。
+    """
+    orig_l = orig_t = 0
+    moved = False
+    try:
+        if hwnd and user32.IsWindow(hwnd) and not user32.IsIconic(hwnd):
+            r = wintypes.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(r)):
+                vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+                vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+                vw = int(user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+                vh = int(user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+                if vw <= 0 or vh <= 0:
+                    vx, vy = 0, 0
+                    vw, vh = int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1))
+                w, h = max(1, r.right - r.left), max(1, r.bottom - r.top)
+                ix1, iy1 = max(r.left, vx), max(r.top, vy)
+                ix2, iy2 = min(r.right, vx + vw), min(r.bottom, vy + vh)
+                vis_area = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+                if vis_area < int(0.35 * w * h):
+                    new_x = max(vx, min(int(r.left), vx + vw - w)) if w < vw else vx
+                    new_y = max(vy, min(int(r.top), vy + vh - h)) if h < vh else vy
+                    orig_l, orig_t = int(r.left), int(r.top)
+                    # SWP_NOSIZE(0x1) | SWP_NOZORDER(0x4) | SWP_NOACTIVATE(0x10)
+                    if user32.SetWindowPos(hwnd, 0, new_x, new_y, 0, 0, 0x0001 | 0x0004 | 0x0010):
+                        moved = True
+                        log(f"🪟 [离屏临时移回] 微信窗口可见面积不足 35%（当前 x={orig_l}, y={orig_t}），临时移回屏幕 ({new_x}, {new_y}) 发送，完成后恢复原位置")
+                        time.sleep(0.20)  # 等 Qt 完成一次真实重绘，恢复 PrintWindow 新鲜帧
+    except Exception:
+        moved = False
+    try:
+        return _send_reply_instant_impl(
+            hwnd, rect, layout, target, final_reply,
+            image_path=image_path, verify_out=verify_out,
+        )
+    finally:
+        if moved:
+            try:
+                user32.SetWindowPos(hwnd, 0, orig_l, orig_t, 0, 0, 0x0001 | 0x0004 | 0x0010)
+            except Exception:
+                pass
+
 
 # ── 每分钟一次「输入框可用性」探针（只粘贴、绝不发送）────────────────────────
 # 目的：验证「消息能否放进微信输入框」这条链路是否还通。连续 3 次失败 = 回复必然发不出去，

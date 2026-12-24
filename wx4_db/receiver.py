@@ -273,6 +273,10 @@ class WeChatDbReceiver:
         self._incoming = queue.Queue()
         self._retry = deque()  # 转发失败重排队：优先于新消息、保持原始顺序
         self._lock = threading.RLock()
+        # 保护「重新解密快照文件 + 读取解密库」的临界区，避免后台轮询与发送前/后
+        # 同步读库验收同时写同一个解密目标文件或交叉读半截文件。
+        # 锁顺序固定为 _db_io_lock -> _lock，反向不得嵌套。
+        self._db_io_lock = threading.RLock()
         self._stop = threading.Event()
         self._first_attempt_done = threading.Event()
         self._thread = None
@@ -760,42 +764,51 @@ class WeChatDbReceiver:
     # -- 轮询 -------------------------------------------------------------
     def _poll_once(self):
         self._expire_verifications()
-        if not self._targets:
-            return
-        refreshed = self._refresh_message_dbs(force=False)
-        if not refreshed:
+        with self._lock:
+            has_targets = bool(self._targets)
+        if not has_targets:
             return
 
         # 一次轮询内跨分片按时间归并；每个分片只在有变化时打开一次
         new_rows = []
         cursor_updates = {}
-        for rel in self._msg_rels:
-            shard = os.path.basename(rel)
-            con = self._ro_connect(self._dec_paths[rel])
-            try:
-                tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
-                names = self._read_name2id(con)
-                for display, wxid in self._targets.items():
-                    table = self._table_for(wxid)
-                    if table not in tables:
-                        continue
-                    with self._lock:
-                        cursor = int(self._cursors.get((shard, display), 0))
-                    rows = con.execute(
-                        f'SELECT local_id, server_id, local_type, real_sender_id, create_time, '
-                        f'message_content, compress_content FROM "{table}" '
-                        f'WHERE local_id > ? ORDER BY local_id ASC',
-                        (cursor,),
-                    ).fetchall()
-                    if not rows:
-                        continue
-                    max_lid = max(int(r["local_id"]) for r in rows)
-                    cursor_updates[(shard, display)] = max_lid
-                    for r in rows:
-                        new_rows.append((int(r["create_time"] or 0), shard, int(r["local_id"] or 0),
-                                         display, wxid, names, r))
-            finally:
-                con.close()
+        with self._db_io_lock:
+            refreshed = self._refresh_message_dbs(force=False)
+            if not refreshed:
+                return
+            dec_paths = dict(self._dec_paths)
+            msg_rels = list(self._msg_rels)
+            with self._lock:
+                targets_snapshot = dict(self._targets)
+            for rel in msg_rels:
+                shard = os.path.basename(rel)
+                if rel not in dec_paths:
+                    continue
+                con = self._ro_connect(dec_paths[rel])
+                try:
+                    tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
+                    names = self._read_name2id(con)
+                    for display, wxid in targets_snapshot.items():
+                        table = self._table_for(wxid)
+                        if table not in tables:
+                            continue
+                        with self._lock:
+                            cursor = int(self._cursors.get((shard, display), 0))
+                        rows = con.execute(
+                            f'SELECT local_id, server_id, local_type, real_sender_id, create_time, '
+                            f'message_content, compress_content FROM "{table}" '
+                            f'WHERE local_id > ? ORDER BY local_id ASC',
+                            (cursor,),
+                        ).fetchall()
+                        if not rows:
+                            continue
+                        max_lid = max(int(r["local_id"]) for r in rows)
+                        cursor_updates[(shard, display)] = max_lid
+                        for r in rows:
+                            new_rows.append((int(r["create_time"] or 0), shard, int(r["local_id"] or 0),
+                                             display, wxid, names, r))
+                finally:
+                    con.close()
 
         if cursor_updates:
             with self._lock:
@@ -1014,3 +1027,179 @@ class WeChatDbReceiver:
                         f"⚠️ [读库核对] 超时未在数据库中看到回复入库【{rec['target']}】："
                         f"「{_preview(rec['expected'], 40)}」"
                     )
+
+    # -- 同步读库发送验收（文字/照片通用，替代事后像素猜测） --------------------
+    def can_verify_outgoing(self, display: str) -> bool:
+        """当前读库链路是否可用于对 display 做同步发送验收。"""
+        try:
+            return bool(
+                self._healthy
+                and self.verify_outgoing
+                and self._wxid
+                and self._dec_paths
+                and self._resolve_target_wxid(display)
+            )
+        except Exception:
+            return False
+
+    def _resolve_target_wxid(self, display: str) -> str:
+        with self._lock:
+            targets = dict(self._targets)
+        s = str(display or "").strip()
+        if not s:
+            return ""
+        if s in targets:
+            return str(targets[s] or "")
+        norm = self._norm_name(s)
+        for name, wxid in targets.items():
+            if self._norm_name(name) == norm:
+                return str(wxid or "")
+        return ""
+
+    def _list_msg_tables(self, con) -> list[str]:
+        out = []
+        for (name,) in con.execute("select name from sqlite_master where type='table'"):
+            if isinstance(name, str) and name.startswith("Msg_") and re.match(r"^[A-Za-z0-9_]+$", name):
+                out.append(name)
+        return out
+
+    def capture_outgoing_snapshot(self, display: str) -> dict | None:
+        """发送前抓取所有会话表的 local_id 上限快照，供发送后精确增量比对。"""
+        if not self.can_verify_outgoing(display):
+            return None
+        wxid = self._resolve_target_wxid(display)
+        target_table = self._table_for(wxid)
+        snap = {
+            "tables": {},
+            "target_table": target_table,
+            "epoch_ts": time.time(),
+            "ts": time.monotonic(),
+        }
+        with self._db_io_lock:
+            self._refresh_message_dbs(force=False)
+            for rel in list(self._msg_rels):
+                path = self._dec_paths.get(rel)
+                if not path:
+                    continue
+                shard = os.path.basename(rel)
+                con = self._ro_connect(path)
+                try:
+                    for table in self._list_msg_tables(con):
+                        row = con.execute(f'SELECT max(local_id) AS m FROM "{table}"').fetchone()
+                        snap["tables"][f"{shard}|{table}"] = int(row["m"] or 0) if row else 0
+                finally:
+                    con.close()
+        return snap
+
+    def _query_new_self_sent(self, snap: dict, target_table: str) -> list[dict]:
+        """查出快照之后所有「我自己发出」的新入库行（跨全部会话表，含串发检测）。"""
+        found = []
+        cutoff_ts = int(snap["epoch_ts"]) - 2
+        with self._db_io_lock:
+            self._refresh_message_dbs(force=False)
+            for rel in list(self._msg_rels):
+                path = self._dec_paths.get(rel)
+                if not path:
+                    continue
+                shard = os.path.basename(rel)
+                con = self._ro_connect(path)
+                try:
+                    names = self._read_name2id(con)
+                    self_ids = {rid for rid, uname in names.items() if uname == self._wxid}
+                    if not self_ids:
+                        continue
+                    for table in self._list_msg_tables(con):
+                        since_lid = int(snap["tables"].get(f"{shard}|{table}", 0))
+                        rows = con.execute(
+                            f'SELECT local_id, server_id, local_type, real_sender_id, create_time, '
+                            f'message_content, compress_content FROM "{table}" '
+                            f'WHERE local_id > ? AND create_time >= ? ORDER BY local_id ASC',
+                            (since_lid, cutoff_ts),
+                        ).fetchall()
+                        for r in rows:
+                            if int(r["real_sender_id"] or 0) not in self_ids:
+                                continue
+                            mtype = normalize_local_type(r["local_type"])
+                            content = decode_content(r["message_content"], r["compress_content"])
+                            norm = normalize_compare(content) if mtype == 1 else ""
+                            found.append({
+                                "shard": shard,
+                                "table": table,
+                                "is_target": table == target_table,
+                                "local_id": int(r["local_id"] or 0),
+                                "mtype": mtype,
+                                "norm": norm,
+                                "raw": content,
+                                "create_time": int(r["create_time"] or 0),
+                            })
+                finally:
+                    con.close()
+        return found
+
+    def wait_outgoing(self, display: str, kind: str, text: str | None,
+                      snap: dict | None, timeout: float = 3.5, poll_interval: float = 0.15) -> dict:
+        """同步等待刚发出的文字/照片写入微信数据库。
+
+        返回 {"status": "ok" | "timeout" | "unavailable" | "misdirected", ...}。
+        - ok: 目标会话表游标之后出现了匹配的正文（kind=text, local_type=1）或图片（kind=image, local_type=3）
+        - misdirected: 目标会话未出现，但在其他会话表里发现了本次内容（文字精确命中或新发图片），疑似串发
+        - timeout: 超时仍未确认入库（调用方应回退到原有像素/输入框验收，不可单凭此判失败重发）
+        """
+        if not snap or not self.can_verify_outgoing(display):
+            return {"status": "unavailable"}
+        target_table = snap.get("target_table") or self._table_for(self._resolve_target_wxid(display))
+        expected_norm = normalize_compare(text) if (kind != "image" and text) else ""
+        if kind != "image" and not expected_norm:
+            return {"status": "unavailable"}
+
+        started = time.monotonic()
+        deadline = started + max(0.2, float(timeout))
+        interval = max(0.05, float(poll_interval))
+        misdirect_candidates = []
+        last_err = None
+
+        while True:
+            try:
+                entries = self._query_new_self_sent(snap, target_table)
+                last_err = None
+            except Exception as e:
+                entries = []
+                last_err = e
+
+            target_text_other = []
+            for entry in entries:
+                if entry["is_target"]:
+                    if kind == "image" and entry["mtype"] == 3:
+                        return {"status": "ok", "entry": entry,
+                                "elapsed": round(time.monotonic() - started, 3)}
+                    if kind != "image" and entry["mtype"] == 1 and entry["norm"] == expected_norm:
+                        return {"status": "ok", "entry": entry,
+                                "elapsed": round(time.monotonic() - started, 3)}
+                else:
+                    # 串发线索收集：只把精确匹配的文字或新增图片列为疑似误发
+                    if kind == "image" and entry["mtype"] == 3:
+                        misdirect_candidates.append(entry)
+                    elif kind != "image" and entry["mtype"] == 1 and entry["norm"] == expected_norm:
+                        misdirect_candidates.append(entry)
+                    elif entry["mtype"] == 1 and entry["norm"]:
+                        target_text_other.append(entry)
+
+            # 文字存在时若目标表出现了「只发出去一小段/异常字符」但内容不一致，先等满短窗口确认无后续完整提交
+            now = time.monotonic()
+            # 精确串发立即上报；非精确的新增图片在确认目标表确实没收到后于窗口末段上报，避免用户同时手发图片误报
+            for m in misdirect_candidates:
+                if kind != "image":
+                    return {"status": "misdirected", "entry": m,
+                            "elapsed": round(time.monotonic() - started, 3)}
+            if misdirect_candidates and (now - started) >= min(0.8, timeout * 0.4):
+                return {"status": "misdirected", "entry": misdirect_candidates[0],
+                        "elapsed": round(time.monotonic() - started, 3)}
+
+            if now >= deadline:
+                res = {"status": "timeout", "elapsed": round(now - started, 3)}
+                if last_err is not None:
+                    res["error"] = str(last_err)
+                if target_text_other:
+                    res["unexpected_target_text"] = target_text_other[-1]["raw"]
+                return res
+            time.sleep(min(interval, max(0.01, deadline - now)))

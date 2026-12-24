@@ -53,8 +53,59 @@ def extract_bot_symbols(names, extra_ns=None):
             tgts = [t.id for t in node.targets if isinstance(t, ast.Name)]
             if any(t in names for t in tgts):
                 exec(compile(ast.get_source_segment(src, node), BOT, "exec"), ns)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.target.id in names:
+                exec(compile(ast.get_source_segment(src, node), BOT, "exec"), ns)
         elif isinstance(node, ast.FunctionDef) and node.name in names:
             exec(compile(ast.get_source_segment(src, node), BOT, "exec"), ns)
+
+    # 自动补齐闭包内被引用的模块级函数与常量（避免远端拆包装函数后白名单漏名触发 NameError）
+    func_nodes = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    assign_map = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for tg in node.targets:
+                if isinstance(tg, ast.Name):
+                    assign_map.setdefault(tg.id, []).append(node)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            assign_map.setdefault(node.target.id, []).append(node)
+
+    need_assigns = {n for n in names if n in assign_map}
+    queue = [n for n in names if n in func_nodes]
+    seen_q = set()
+    while queue:
+        cur = queue.pop()
+        if cur in seen_q:
+            continue
+        seen_q.add(cur)
+        for sub in ast.walk(func_nodes[cur]):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                if sub.id in func_nodes and sub.id not in seen_q:
+                    queue.append(sub.id)
+                elif sub.id in assign_map:
+                    need_assigns.add(sub.id)
+
+    ns.setdefault("ctypes", ctypes)
+    ns.setdefault("threading", threading)
+    ns.setdefault("queue", __import__("queue"))
+    for base_k in ("user32", "kernel32", "gdi32"):
+        ns.setdefault(base_k, getattr(ctypes.windll, base_k, None))
+
+    # 先补常量（失败的如依赖模块全局句柄则跳过），再补函数保证定义齐全
+    for cname in sorted(need_assigns):
+        if cname in ns:
+            continue
+        for anode in assign_map[cname]:
+            try:
+                exec(compile(ast.get_source_segment(src, anode), BOT, "exec"), ns)
+            except Exception:
+                pass
+    for fname in sorted(seen_q):
+        if fname not in ns:
+            exec(compile(ast.get_source_segment(src, func_nodes[fname]), BOT, "exec"), ns)
+    # 单元测试离线安全桩：绝不真实暂停 noway 或外发推送通知
+    ns["pause_noway"] = lambda *a, **k: False
+    ns["notify_chuckfang"] = lambda *a, **k: None
     return ns
 
 
@@ -125,6 +176,7 @@ def run_all_tests():
         "LAST_SIDEBAR_OCR",
         "LAST_CHAT_OCR",
         "_LAST_CALIBRATED_LOG_KEY",
+        "_LAST_CALIBRATED_VALUES",
         "BUILTIN_IGNORED_KEYWORDS",
         "_GROUP_KEYWORDS_RE",
         "_GROUP_TAIL_NAME_RE",
@@ -189,6 +241,8 @@ def run_all_tests():
         "_CFG_WARNED",
         "record_conversation_turn",
         "scan_and_reply_wechat",
+        "_scan_and_reply_impl",
+        "_send_reply_instant_impl",
     })
 
     real_forward_fn = ns["forward_message_to_webhook"]
@@ -550,6 +604,10 @@ def run_all_tests():
         ns["datetime"] = _dt.datetime
         ns["hmac"] = hmac
         ns["json"] = json
+        # forward_message_to_webhook 现固定走 noway /api/chat/send（Bearer 鉴权）；
+        # 将硬编码基址/令牌重定向到本机测试服务，避免访问真实 6656 端口。
+        ns["NOWAY_API_BASE"] = f"http://127.0.0.1:{port}"
+        ns["NOWAY_BEARER"] = "test-bearer"
         ns["LAST_PROCESSED_SIGNATURE"].clear()
         ns["LAST_FORWARDED_SIGNATURE"].clear()
         ns["reset_scan_caches"](chat_only=False)
@@ -562,8 +620,8 @@ def run_all_tests():
         payload = json.loads(body.decode("utf-8"))
         assert payload["source"] == "wechat" and payload["sender"] == TARGET, payload
         assert payload["text"] == "晚上一起吃饭不？" and payload["image_count"] == 0, payload
-        expect_sig = hmac.new(b"test-secret", body, hashlib.sha256).hexdigest()
-        assert hdrs.get("X-Webhook-Signature") == expect_sig, "10a HMAC 签名不一致"
+        assert payload["content"] == "晚上一起吃饭不？" and payload["msg_type"] == 1, payload
+        assert hdrs.get("Authorization") == "Bearer test-bearer", "10a Bearer 鉴权头不一致"
         assert "timestamp" in payload and "T" in payload["timestamp"], payload
 
         # 10b: 同画面重复扫描不重复转发
@@ -587,14 +645,14 @@ def run_all_tests():
         ns["scan_and_reply_wechat"](10003)
         assert len(srv_state["requests"]) == 3, "10c 重试成功后不应继续重复发送"
 
-        # 10d: 图文消息（image_count=1）
+        # 10d: 文字+图片同屏消息（当前按待回复文字逐条转发，文字气泡 image_count=0）
         t10["chat_text"] = "看这张照片"
         t10["images"] = [{"box": (0, 0, 10, 10), "img_hash": "img-hash-1", "last_y": 520}]
         mutate_frame(chat=True)
         ns["scan_and_reply_wechat"](10003)
         assert len(srv_state["requests"]) == 4, f"10d 图文应转发，实际={len(srv_state['requests'])}"
         p4 = json.loads(srv_state["requests"][3][1].decode("utf-8"))
-        assert p4["sender"] == TARGET and p4["text"] == "看这张照片" and p4["image_count"] == 1, p4
+        assert p4["sender"] == TARGET and p4["text"] == "看这张照片" and p4["image_count"] == 0, p4
 
         # 10e: 纯图片消息（text 为空，image_count=1）
         t10["chat_text"] = ""
@@ -647,7 +705,7 @@ def run_all_tests():
         srv.shutdown()
         srv.server_close()
 
-    print("[PASS] 10. 帅帅帅帅帅啊全场景模拟（签名/去重/失败重试/图文/纯图/非目标/群聊拦截/切回转发/发图验收）校验通过")
+    print("[PASS] 10. 帅帅帅帅帅啊全场景模拟（Bearer/去重/失败重试/图文/纯图/非目标/群聊拦截/切回转发/发图验收）校验通过")
 
     run_send_resilience_tests()
 
@@ -674,6 +732,11 @@ def run_send_resilience_tests():
         @staticmethod
         def sleep(_seconds):
             return None
+
+    # 被测流程里 _touch_wechat_activity / 耗时统计会读真实时间，只把 sleep 置空即可
+    FakeTime.time = staticmethod(time.time)
+    FakeTime.monotonic = staticmethod(time.monotonic)
+    FakeTime.perf_counter = staticmethod(time.perf_counter)
 
     state = {}
 
@@ -817,6 +880,19 @@ def run_send_resilience_tests():
 
     send_ns["_post_ctrl_key_message"] = fake_ctrl
 
+    def fake_inject_wmchar(_hwnd, text):
+        # 单行纯文字后台直达：模拟 WM_CHAR 已把文字写入输入框（fail_bg_stage 时不落墨迹）
+        state["clipboard_text"] = text
+        state["clipboard_image"] = None
+        if not state["fail_bg_stage"]:
+            state["input_has_text"] = True
+        return True
+
+    send_ns["_inject_text_wmchar"] = fake_inject_wmchar
+    send_ns["wait_photo_staged"] = lambda hwnd, l, base: (
+        True, send_ns["grab_wechat_window"](hwnd)[0], 100, False, "测试模拟预览落框"
+    )
+
     def fake_key(_hwnd, vk, hold=0.025, settle=0.02):
         state["key_calls"].append(vk)
         if vk == 0x0D and (state["input_has_text"] or state["staged_image"]):
@@ -864,18 +940,18 @@ def run_send_resilience_tests():
     assert ok is True, f"遮挡后台文字发送应成功，logs={logs}"
     assert state["activate_called"] == 0, "后台通道成功时不应调用前台提权 activate_wechat"
     assert state["fg"] == CHROME, f"发送后前台必须还原为原浏览器 {CHROME}，实际={state['fg']}"
-    assert state["ctrl_calls"] == [0x56] and state["key_calls"] == [0x0D], (state["ctrl_calls"], state["key_calls"])
+    assert state["ctrl_calls"] == [] and state["key_calls"] == [0x0D], (state["ctrl_calls"], state["key_calls"])
     assert len(state["clicks"]) == 2 and state["clicks"][0][1] == 210 and state["clicks"][1][1] >= H - lay["input_h"], state["clicks"]
     assert any("后台静默秒回成功" in m for m in logs), logs
 
-    # 11c: 浏览器占前台 + 照片后台直达（Ctrl+V 图片剪贴板 + Enter + 聊天区差分验收）
+    # 11c: 照片走前台 keybd_event 通道（单行文字才走 WM_CHAR；照片依赖前台真实 Ctrl+V + 预览落框确认）
     reset_state(fg=CHROME, title=TARGET)
     logs.clear()
     ok = send_ns["send_reply_instant"](WX, [0, 0, W, H], dict(lay), TARGET, "", image_path="fake-photo.png")
-    assert ok is True, f"遮挡后台照片发送应成功，logs={logs}"
-    assert state["activate_called"] == 0 and state["fg"] == CHROME, (state["activate_called"], state["fg"])
-    assert state["ctrl_calls"] == [0x56] and state["key_calls"] == [0x0D], (state["ctrl_calls"], state["key_calls"])
-    assert any("后台静默发图成功" in m for m in logs), logs
+    assert ok is True, f"照片发送应成功，logs={logs}"
+    assert state["activate_called"] == 1 and state["fg"] == CHROME, (state["activate_called"], state["fg"])
+    assert state["ctrl_calls"] == [] and state["key_calls"] == [], (state["ctrl_calls"], state["key_calls"])
+    assert any("前台兜底发图成功" in m for m in logs), logs
 
     # 11d: 后台粘贴文字未入框时不得误按 Enter / 不得误判“已发出”，应自动切前台兜底并最终还原焦点
     reset_state(fg=CHROME, title=TARGET, fail_bg_stage=True)
@@ -884,7 +960,7 @@ def run_send_resilience_tests():
     assert ok is True, f"后台失败后前台兜底应成功，logs={logs}"
     assert state["activate_called"] == 1, f"应恰好走一次前台兜底，实际={state['activate_called']}"
     assert state["fg"] == CHROME, f"兜底发送后前台必须还原为原浏览器，实际={state['fg']}"
-    assert any("后台粘贴未生效" in m for m in logs) and any("前台兜底秒回成功" in m for m in logs), logs
+    assert any("后台文字注入未生效" in m for m in logs) and any("前台兜底秒回成功" in m for m in logs), logs
 
     # 11e: 后台与前台都未能把文字粘入输入框 -> 必须返回失败，绝不能把空输入框当成“发送未验证”
     reset_state(fg=CHROME, title=TARGET, fail_bg_stage=True, fail_fg_stage=True)
@@ -902,7 +978,7 @@ def run_send_resilience_tests():
     assert state["fg"] == CHROME and len(state["setfg_calls"]) >= 3, (state["fg"], state["setfg_calls"])
     assert any(a == 2 and b == 1 and c for a, b, c in state["attached"]), state["attached"]
 
-    print("[PASS] 11. 发送抗遮挡回归（空框绿光标不误判 / 文字后台直达 / 照片后台直达 / 前台兜底 / 双失败不误报 / 焦点还原重试）校验通过")
+    print("[PASS] 11. 发送抗遮挡回归（空框绿光标不误判 / 文字后台直达 / 照片前台通道 / 前台兜底 / 双失败不误报 / 焦点还原重试）校验通过")
 
 
 if __name__ == "__main__":

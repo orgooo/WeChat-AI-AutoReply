@@ -65,6 +65,7 @@ def _resolve_noway_dir() -> str:
     if env_dir:
         candidates.append(env_dir)
     candidates.append(os.path.normpath(os.path.join(WORKSPACE_DIR, "..", "noway")))
+    candidates.append(r"C:\code\noway")
     candidates.append(r"D://code//noway")
     for cand in candidates:
         if os.path.isdir(os.path.join(cand, "target", "debug")) or os.path.isdir(
@@ -828,7 +829,7 @@ class WeChatBotGUI(FramelessMainWindow):
 
         default = {
             "whitelist_mode": True,
-            "whitelist": [],
+            "whitelist": ["帅帅帅帅帅啊"],
             "blacklist": [
                 "微信团队",
                 "文件传输助手",
@@ -849,9 +850,9 @@ class WeChatBotGUI(FramelessMainWindow):
             "enable_voice_to_text": False,
             "auto_start_noway": True,
             "webhook": {
-                "enabled": False,
-                "url": "",
-                "secret": "",
+                "enabled": True,
+                "url": "http://127.0.0.1:6656/api/chat/send",
+                "secret": "test-chat-token",
                 "timeout_seconds": 3.0,
             },
         }
@@ -1094,6 +1095,9 @@ class WeChatBotGUI(FramelessMainWindow):
             )
             return
 
+        # noway /api/chat/send 需要 content / msg_type 与 Bearer 鉴权；
+        # 普通自定义 webhook 仍保持原 payload 与 HMAC 签名语义。
+        is_noway_chat = "/api/chat/send" in url
         payload = {
             "source": "wechat",
             "sender": sender,
@@ -1101,10 +1105,15 @@ class WeChatBotGUI(FramelessMainWindow):
             "image_count": image_count,
             "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
+        if is_noway_chat:
+            payload["content"] = text or ("[微信图片 x%d]" % image_count if image_count else "[微信消息]")
+            payload["msg_type"] = 1
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json; charset=utf-8"}
         secret = str(hook.get("secret") or "")
-        if secret:
+        if is_noway_chat and secret:
+            headers["Authorization"] = "Bearer " + secret
+        elif secret:
             headers["X-Webhook-Signature"] = hmac.new(
                 secret.encode("utf-8"), body, hashlib.sha256
             ).hexdigest()
@@ -1115,7 +1124,7 @@ class WeChatBotGUI(FramelessMainWindow):
         self.sandboxPage.txtHookOut.setPlainText(
             f"POST {url}\n"
             f"{json.dumps(payload, ensure_ascii=False, indent=2)}\n"
-            + (f"X-Webhook-Signature: {headers['X-Webhook-Signature']}\n" if secret else "")
+            + "".join(f"{k}: {v}\n" for k, v in headers.items() if k != "Content-Type")
             + "\n等待响应..."
         )
 
