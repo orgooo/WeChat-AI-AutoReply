@@ -5291,10 +5291,114 @@ def _send_reply_instant_impl(hwnd, rect, layout, target, final_reply, image_path
 
     return send_success
 
+def _virtual_screen_rect():
+    """返回虚拟桌面物理坐标 (vx, vy, vw, vh)；异常时回退主屏。"""
+    try:
+        vx = int(user32.GetSystemMetrics(76))
+        vy = int(user32.GetSystemMetrics(77))
+        vw = int(user32.GetSystemMetrics(78))
+        vh = int(user32.GetSystemMetrics(79))
+    except Exception:
+        vx = vy = 0
+        vw = vh = 0
+    if vw <= 0 or vh <= 0:
+        vx = vy = 0
+        try:
+            vw = int(user32.GetSystemMetrics(0)) or 1920
+            vh = int(user32.GetSystemMetrics(1)) or 1080
+        except Exception:
+            vw, vh = 1920, 1080
+    return vx, vy, vw, vh
+
+
+def _rect_visible_ratio(rect):
+    """窗口矩形落在虚拟桌面内的可见面积比例（0~1）。"""
+    vx, vy, vw, vh = _virtual_screen_rect()
+    w = max(1, int(rect.right - rect.left))
+    h = max(1, int(rect.bottom - rect.top))
+    ix1, iy1 = max(int(rect.left), vx), max(int(rect.top), vy)
+    ix2, iy2 = min(int(rect.right), vx + vw), min(int(rect.bottom), vy + vh)
+    return max(0, ix2 - ix1) * max(0, iy2 - iy1) / float(w * h)
+
+
+def _pick_visible_wechat_rect(hwnd):
+    """选出微信回到桌面时的可见坐标：优先用 GUI 保存的 saved_window_rect，不可见则居中主屏。"""
+    vx, vy, vw, vh = _virtual_screen_rect()
+    x = y = None
+    w = h = 0
+    try:
+        cfg = load_config()
+        sr = cfg.get("saved_window_rect") if isinstance(cfg, dict) else None
+        if isinstance(sr, (list, tuple)) and len(sr) >= 4:
+            x, y, w, h = (int(sr[0]), int(sr[1]), int(sr[2]), int(sr[3]))
+    except Exception:
+        x = y = None
+        w = h = 0
+    if w < 300 or h < 200:
+        try:
+            r = wintypes.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(r)):
+                w = max(300, int(r.right - r.left))
+                h = max(200, int(r.bottom - r.top))
+        except Exception:
+            pass
+    if w < 300 or h < 200:
+        w, h = 1100, 750
+    # 窗口比桌面还大时收缩到桌面内
+    w = min(w, max(300, vw))
+    h = min(h, max(200, vh))
+    if x is not None and y is not None:
+        probe = wintypes.RECT(left=x, top=y, right=x + w, bottom=y + h)
+        if _rect_visible_ratio(probe) >= 0.5:
+            return int(x), int(y), int(w), int(h)
+    # saved_window_rect 缺失/离屏：居中放到主屏
+    x = vx + max(0, (vw - w) // 2)
+    y = vy + max(0, (vh - h) // 2)
+    return int(x), int(y), int(w), int(h)
+
+
+def restore_wechat_to_desktop(hwnd, reason="", force=False):
+    """把离屏/隐藏/最小化的微信窗口主动召回到桌面可见位置（静默、不置顶、不抢焦点）。
+
+    返回 True 表示确实执行了召回；窗口本来就在桌面上可见时返回 False。
+    force=True 时无论当前是否可见都按 saved_window_rect 重新摆回桌面（发送失败兜底用）。
+    """
+    try:
+        if not hwnd or not user32.IsWindow(hwnd):
+            return False
+        r = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(r)):
+            return False
+        iconic = bool(user32.IsIconic(hwnd))
+        visible = bool(user32.IsWindowVisible(hwnd))
+        if not force and not iconic and visible and _rect_visible_ratio(r) >= 0.35:
+            return False
+        x, y, w, h = _pick_visible_wechat_rect(hwnd)
+        if iconic:
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        if not visible:
+            user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+        ok = bool(user32.SetWindowPos(
+            hwnd, 0, x, y, w, h,
+            0x0004 | 0x0010 | 0x0040,  # SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW
+        ))
+        time.sleep(0.18)  # 等 Qt 重新渲染一帧，后续 PrintWindow 才是新鲜画面
+        why = f"（{reason}）" if reason else ""
+        if ok:
+            log(f"🪟 [主动召回桌面] 微信处于离屏/不可见/最小化状态{why}，已把微信移回桌面可见位置 ({x}, {y}, {w}x{h})，不抢焦点")
+        else:
+            log(f"⚠️ [主动召回桌面] SetWindowPos 失败{why}，微信仍在离屏/不可见位置")
+        return ok
+    except Exception as e:
+        log(f"⚠️ [主动召回桌面] 移动微信窗口异常: {e}")
+        return False
+
+
 def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None, verify_out=None):
     """离屏窗口兜底包装：窗口完全/大部移出虚拟屏幕时 PrintWindow 像素不刷新（抓到的永远是旧帧），
     导致输入框残留/落框/清空三个像素门全部失真。这里在「大部分不可见」时用 SWP_NOACTIVATE
-    临时把窗口挪回虚拟屏幕内执行原发送流程，finally 恢复原离屏坐标（不激活、不抢前台）。
+    临时把窗口挪回虚拟屏幕内执行原发送流程；发送成功 finally 恢复原离屏坐标（不激活、不抢前台），
+    发送失败则不再塞回离屏，直接召回桌面可见位置便于人工处理。
     """
     orig_l = orig_t = 0
     moved = False
@@ -5324,15 +5428,22 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None,
                         time.sleep(0.20)  # 等 Qt 完成一次真实重绘，恢复 PrintWindow 新鲜帧
     except Exception:
         moved = False
+    result = False
     try:
-        return _send_reply_instant_impl(
+        result = _send_reply_instant_impl(
             hwnd, rect, layout, target, final_reply,
             image_path=image_path, verify_out=verify_out,
         )
+        return result
     finally:
         if moved:
             try:
-                user32.SetWindowPos(hwnd, 0, orig_l, orig_t, 0, 0, 0x0001 | 0x0004 | 0x0010)
+                if result:
+                    user32.SetWindowPos(hwnd, 0, orig_l, orig_t, 0, 0, 0x0001 | 0x0004 | 0x0010)
+                else:
+                    # 输入/发送失败：别再把微信塞回离屏，按保存的桌面位置召回，便于人工查看处理
+                    if not restore_wechat_to_desktop(hwnd, "发送失败", force=True):
+                        user32.SetWindowPos(hwnd, 0, orig_l, orig_t, 0, 0, 0x0001 | 0x0004 | 0x0010)
             except Exception:
                 pass
 
@@ -5432,10 +5543,49 @@ def _input_probe_failed(reason):
     _INPUT_PROBE["fails"] = 0
 
 
+def _probe_input_once(hwnd, layout):
+    """在微信当前画面上执行一次「残留检查 → 粘贴 → 墨迹检测 → 清空」。
+
+    返回 (ok, reason)：ok=None 表示抓不到图（本轮跳过，不算失败）。
+    """
+    img, _, _ = grab_wechat_window(hwnd)
+    if not img:
+        return None, None
+    W, H = img.size
+    if _input_box_has_residue(img, layout):
+        if not clear_input_box_residue(hwnd, layout, allow_foreground=False):
+            return False, "输入框有残留且清不干净"
+    # 与发送链路同一坐标口径（输入框安全中心）
+    x = int(layout["chat_start_x"] + 0.40 * (W - layout["chat_start_x"]))
+    y = int(H - layout["input_h"] * 0.55)
+    snap = snapshot_clipboard()
+    try:
+        if not safe_clipboard_copy(INPUT_PROBE_TEXT):
+            return False, "剪贴板写入失败"
+        post_click_client_point(hwnd, x, y)
+        time.sleep(0.05)
+        if not _post_ctrl_key_message(hwnd, 0x56, hold=0.02, settle=0.10):
+            return False, "Ctrl+V 投递失败"
+        time.sleep(0.15)
+        img2, _, _ = grab_wechat_window(hwnd)
+        ok = bool(img2 and input_box_has_text(img2, layout))
+        # 无论成败都清空探针文字：绝不能留到真实发送里被一起发出去
+        cleared = clear_input_box_residue(hwnd, layout, allow_foreground=False)
+        if ok and cleared:
+            return True, ""
+        if ok and not cleared:
+            return False, "探针文字已入框但清空失败"
+        return False, "粘贴后输入框无墨迹"
+    finally:
+        restore_clipboard(snap)
+
+
 def probe_wechat_input(hwnd, rect, layout):
     """每分钟探一次「能否把文字放进微信输入框」：只粘贴、绝不按回车。
 
     成功静默；失败后 5s 重试，连续 3 次失败暂停 noway 并通知。
+    输入失败（尤其是微信仍处于离屏/不可见导致抓图是旧帧）时，主动把微信召回桌面再重试一次，
+    避免离屏旧帧被误判成输入不可用而暂停 noway。
     """
     now = time.time()
     # 正常 60s 一次；失败后 5s 一次（第三次失败会暂停并归零）
@@ -5444,45 +5594,29 @@ def probe_wechat_input(hwnd, rect, layout):
         return
     _INPUT_PROBE["at"] = now
 
-    img, _, _ = grab_wechat_window(hwnd)
-    if not img:
-        return  # 抓不到图不算失败（窗口最小化等由主循环统一处理）
-    W, H = img.size
-    if _input_box_has_residue(img, layout):
-        if not clear_input_box_residue(hwnd, layout, allow_foreground=False):
-            _input_probe_failed("输入框有残留且清不干净")
-            return
-    # 与发送链路同一坐标口径（输入框安全中心）
-    x = int(layout["chat_start_x"] + 0.40 * (W - layout["chat_start_x"]))
-    y = int(H - layout["input_h"] * 0.55)
-    snap = snapshot_clipboard()
-    try:
-        if not safe_clipboard_copy(INPUT_PROBE_TEXT):
-            _input_probe_failed("剪贴板写入失败")
-            return
-        post_click_client_point(hwnd, x, y)
-        time.sleep(0.05)
-        if not _post_ctrl_key_message(hwnd, 0x56, hold=0.02, settle=0.10):
-            _input_probe_failed("Ctrl+V 投递失败")
-            return
-        time.sleep(0.15)
-        img2, _, _ = grab_wechat_window(hwnd)
-        ok = bool(img2 and input_box_has_text(img2, layout))
-        # 无论成败都清空探针文字：绝不能留到真实发送里被一起发出去
-        cleared = clear_input_box_residue(hwnd, layout, allow_foreground=False)
-        if ok and cleared:
-            if _INPUT_PROBE["auto_paused"]:
-                # 只恢复「探针自己暂停的」：人工暂停不会走到这里（auto_paused 只在暂停成功后置位）
-                _noway_resume()
-                _INPUT_PROBE["auto_paused"] = False
-            log("🧪 [输入框探针] 通过（文字可入框，已清空）")
-            _INPUT_PROBE["fails"] = 0
-        elif ok and not cleared:
-            _input_probe_failed("探针文字已入框但清空失败")
-        else:
-            _input_probe_failed("粘贴后输入框无墨迹")
-    finally:
-        restore_clipboard(snap)
+    ok, reason = _probe_input_once(hwnd, layout)
+    if ok is False:
+        # 输入失败：若微信处于离屏/隐藏/最小化，主动召回桌面并重试一次
+        if restore_wechat_to_desktop(hwnd, f"输入框探针失败：{reason}"):
+            img_after, _, _ = grab_wechat_window(hwnd)
+            if img_after:
+                try:
+                    W2, H2 = img_after.size
+                    layout_after = compute_wechat_layout(W2, H2, np.array(img_after))
+                    ok, reason = _probe_input_once(hwnd, layout_after)
+                except Exception as retry_err:
+                    log(f"⚠️ [输入框探针] 召回桌面后重试异常: {retry_err}")
+    if ok is None:
+        return
+    if ok:
+        if _INPUT_PROBE["auto_paused"]:
+            # 只恢复「探针自己暂停的」：人工暂停不会走到这里（auto_paused 只在暂停成功后置位）
+            _noway_resume()
+            _INPUT_PROBE["auto_paused"] = False
+        log("🧪 [输入框探针] 通过（文字可入框，已清空）")
+        _INPUT_PROBE["fails"] = 0
+    else:
+        _input_probe_failed(reason)
 
 # =============================================================================
 # 7. 左右双轨协同感知引擎 (DUAL-TRACK COLLABORATIVE ENGINE)

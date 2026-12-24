@@ -12,6 +12,7 @@
 """
 import ast
 import ctypes
+import ctypes.wintypes as wintypes
 import hashlib
 import hmac
 import io
@@ -708,6 +709,7 @@ def run_all_tests():
     print("[PASS] 10. 帅帅帅帅帅啊全场景模拟（Bearer/去重/失败重试/图文/纯图/非目标/群聊拦截/切回转发/发图验收）校验通过")
 
     run_send_resilience_tests()
+    run_probe_return_desktop_tests()
 
     print("\n✅ 全部 ROI 裁切与视觉分割线校准测试 PASS，零缺陷！")
 
@@ -979,6 +981,175 @@ def run_send_resilience_tests():
     assert any(a == 2 and b == 1 and c for a, b, c in state["attached"]), state["attached"]
 
     print("[PASS] 11. 发送抗遮挡回归（空框绿光标不误判 / 文字后台直达 / 照片前台通道 / 前台兜底 / 双失败不误报 / 焦点还原重试）校验通过")
+
+
+def run_probe_return_desktop_tests():
+    """12. 输入失败时主动把离屏微信召回桌面并重试（探针/发送失败兜底）。"""
+    WX = 263954
+    W, H = 1000, 700
+    SAVED = [1062, 234, 894, 697]
+    OFFS = [-2000, -2000, -1106, -1303]
+    lay = {
+        "sidebar_w": 70,
+        "chat_start_x": 380,
+        "header_h": 80,
+        "input_h": 180,
+        "total_w_px": W,
+        "total_h_px": H,
+    }
+    state = {}
+    logs = []
+    failures = []
+
+    def reset(offscreen=True, paste_lands=True, send_result=False):
+        state.clear()
+        state.update({
+            "rect": list(OFFS if offscreen else [SAVED[0], SAVED[1], SAVED[0] + SAVED[2], SAVED[1] + SAVED[3]]),
+            "on_screen": not offscreen,
+            "visible": True,
+            "iconic": False,
+            "rect_calls": 0,
+            "setpos": [],
+            "show": [],
+            "input_has_text": False,
+            "paste_lands": paste_lands,
+            "send_result": send_result,
+        })
+        logs.clear()
+        failures.clear()
+        probe_ns["_INPUT_PROBE"].update({"at": 0.0, "fails": 0, "auto_paused": False})
+
+    class FakeTime:
+        @staticmethod
+        def sleep(_seconds):
+            return None
+
+    FakeTime.time = staticmethod(time.time)
+    FakeTime.monotonic = staticmethod(time.monotonic)
+    FakeTime.perf_counter = staticmethod(time.perf_counter)
+
+    class FakeUser32:
+        def IsWindow(self, _h):
+            return True
+
+        def GetWindowRect(self, _h, ptr):
+            state["rect_calls"] += 1
+            r = ctypes.cast(ptr, ctypes.POINTER(wintypes.RECT)).contents
+            l, t, rr, b = state["rect"]
+            r.left, r.top, r.right, r.bottom = l, t, rr, b
+            return 1
+
+        def IsIconic(self, _h):
+            return bool(state["iconic"])
+
+        def IsWindowVisible(self, _h):
+            return bool(state["visible"])
+
+        def ShowWindow(self, _h, n):
+            state["show"].append(n)
+            state["visible"] = True
+            state["iconic"] = False
+            return 1
+
+        def SetWindowPos(self, _h, _after, x, y, w, h, flags):
+            state["setpos"].append((x, y, w, h, flags))
+            l, t, r, b = state["rect"]
+            if w or h:
+                nw = w or (r - l)
+                nh = h or (b - t)
+                nl, nt = x, y
+            else:
+                nl, nt, nw, nh = l + (x - l), t + (y - t), r - l, b - t
+            state["rect"] = [nl, nt, nl + nw, nt + nh]
+            ix1, iy1 = max(nl, 0), max(nt, 0)
+            ix2, iy2 = min(nl + nw, 1920), min(nt + nh, 1080)
+            state["on_screen"] = (ix2 > ix1 and iy2 > iy1)
+            return 1
+
+        def GetSystemMetrics(self, idx):
+            return {76: 0, 77: 0, 78: 1920, 79: 1080, 0: 1920, 1: 1080}.get(idx, 0)
+
+    def fake_grab(_hwnd):
+        img = Image.new("RGB", (W, H), (250, 250, 250))
+        if state["on_screen"] and state["input_has_text"]:
+            ImageDraw.Draw(img).rectangle([430, 548, 650, 575], fill=(30, 30, 30))
+        return img, list(state["rect"]), 1.0
+
+    def fake_box_has_text(img, _layout):
+        return img.getpixel((440, 560)) == (30, 30, 30)
+
+    def fake_paste_ctrl(_hwnd, vk, hold=0.02, settle=0.10):
+        if vk == 0x56 and state["paste_lands"]:
+            state["input_has_text"] = True
+        return True
+
+    def fake_clear(_hwnd, _layout, allow_foreground=False):
+        state["input_has_text"] = False
+        return True
+
+    probe_ns = extract_bot_symbols(
+        {
+            "probe_wechat_input", "_probe_input_once", "restore_wechat_to_desktop",
+            "_pick_visible_wechat_rect", "_rect_visible_ratio", "_virtual_screen_rect",
+            "send_reply_instant",
+        },
+        extra_ns={
+            "ctypes": ctypes,
+            "wintypes": wintypes,
+            "time": FakeTime,
+            "user32": FakeUser32(),
+            "log": lambda msg: logs.append(msg),
+            "load_config": lambda: {"saved_window_rect": list(SAVED)},
+            "grab_wechat_window": fake_grab,
+            "_input_box_has_residue": lambda img, l: False,
+            "clear_input_box_residue": fake_clear,
+            "snapshot_clipboard": lambda: "snap",
+            "restore_clipboard": lambda _s: None,
+            "safe_clipboard_copy": lambda _t: True,
+            "post_click_client_point": lambda _h, _x, _y: None,
+            "_post_ctrl_key_message": fake_paste_ctrl,
+            "input_box_has_text": fake_box_has_text,
+            "compute_wechat_layout": lambda _w, _h, _arr: dict(lay),
+            "_input_probe_failed": lambda reason: failures.append(reason),
+            "_INPUT_PROBE": {"at": 0.0, "fails": 0, "auto_paused": False},
+            "INPUT_PROBE_RETRY_SEC": 5,
+            "INPUT_PROBE_TEXT": "输入框连通性测试",
+            "_noway_resume": lambda: True,
+            "_send_reply_instant_impl": lambda *a, **k: state["send_result"],
+        },
+    )
+
+    # 12a: 微信离屏且首次粘贴抓到的还是旧帧（无墨迹）→ 主动召回桌面 + 立即重试成功，不计失败
+    reset(offscreen=True, paste_lands=True)
+    probe_ns["probe_wechat_input"](WX, list(state["rect"]), dict(lay))
+    assert not failures, f"召回桌面后重试成功不应计失败，failures={failures}, logs={logs}"
+    assert state["on_screen"] is True and state["rect"] == [SAVED[0], SAVED[1], SAVED[0] + SAVED[2], SAVED[1] + SAVED[3]], state["rect"]
+    assert len(state["setpos"]) >= 1, "离屏窗口应被 SetWindowPos 移回桌面"
+    assert any("主动召回桌面" in m for m in logs) and any("输入框探针] 通过" in m for m in logs), logs
+
+    # 12b: 微信本来就在桌面上、粘贴确实没墨迹 → 不应乱移窗口，正常计一次失败
+    reset(offscreen=False, paste_lands=False)
+    expected_rect = list(state["rect"])
+    probe_ns["probe_wechat_input"](WX, list(state["rect"]), dict(lay))
+    assert failures == ["粘贴后输入框无墨迹"], failures
+    assert state["setpos"] == [] and state["rect"] == expected_rect, (state["setpos"], state["rect"])
+    assert not any("主动召回桌面" in m for m in logs), logs
+
+    # 12c: 离屏发送失败 → 不塞回离屏，直接召回桌面便于人工处理
+    reset(offscreen=True, send_result=False)
+    ok = probe_ns["send_reply_instant"](WX, [0, 0, W, H], dict(lay), "目标好友", "发送失败兜底")
+    assert ok is False, "stub 应返回失败"
+    assert state["rect"] == [SAVED[0], SAVED[1], SAVED[0] + SAVED[2], SAVED[1] + SAVED[3]], state["rect"]
+    assert any("主动召回桌面" in m for m in logs), logs
+
+    # 12d: 离屏发送成功 → 仍按原策略恢复离屏坐标（保持静默）
+    reset(offscreen=True, send_result=True)
+    ok = probe_ns["send_reply_instant"](WX, [0, 0, W, H], dict(lay), "目标好友", "发送成功")
+    assert ok is True
+    assert state["rect"] == OFFS, f"成功发送后应恢复离屏坐标，实际={state['rect']}"
+    assert not any("主动召回桌面" in m for m in logs), logs
+
+    print("[PASS] 12. 输入失败主动召回桌面回归（离屏旧帧→召回重试 / 桌面失败不乱移 / 发送失败留桌面 / 发送成功仍静默离屏）校验通过")
 
 
 if __name__ == "__main__":
