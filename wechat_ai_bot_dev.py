@@ -3292,13 +3292,15 @@ def _refresh_runtime_db_state():
 
 
 def _startup_notify_text(cfg, noway_ok=True, noway_err="", noway_started=True):
+    """启动通知文本：只报整体就绪状态和真正阻塞发送的异常，不逐项罗列必需组件。
+
+    noway 后端不是必须启动的：未启动只在同一行提示，不算「暂不可发送」；
+    已启动但探测不可达才作为异常原因。
+    """
     st = BOT_RUNTIME_STATE
     listener_ok = bool(st.get("listener_ok"))
     wechat_found = bool(st.get("wechat_found"))
     wechat_iconic = bool(st.get("wechat_iconic"))
-    db_mode = str(st.get("db_mode") or "unknown")
-    db_healthy = bool(st.get("db_healthy"))
-    db_error = str(st.get("db_error") or "")
 
     problems = []
     if not listener_ok:
@@ -3307,51 +3309,14 @@ def _startup_notify_text(cfg, noway_ok=True, noway_err="", noway_started=True):
         problems.append("未检测到微信窗口")
     elif wechat_iconic:
         problems.append("微信窗口已最小化（转发暂停）")
-    if not noway_started:
-        problems.append("noway 未启动")
-    elif not noway_ok:
+    if noway_started and not noway_ok:
         problems.append("noway 暂不可达")
 
-    lines = []
-    if not problems:
-        lines.append("✅ 微信转发服务已就绪，消息可以发送")
-    else:
-        lines.append("⚠️ 微信转发服务已启动，但暂不可发送：" + "、".join(problems))
-
-    host, port = NOWAY_REPLY_LISTEN
-    if listener_ok:
-        lines.append(f"· 回调监听：{host}:{port} 正常")
-    else:
-        err = str(st.get("listener_error") or "").strip()
-        lines.append(f"· 回调监听：未启动（{err or '端口占用/启动失败'}，后台自动重试中）")
-
-    if wechat_found:
-        wx_state = "已最小化（转发暂停）" if wechat_iconic else "正常"
-        lines.append(f"· 微信窗口：WeChat {st.get('wechat_ver') or '?'}.x {wx_state}")
-    else:
-        lines.append("· 微信窗口：未检测到（请先登录并打开微信）")
-
-    if db_mode == "db" and db_healthy:
-        targets = st.get("db_targets") or []
-        tgt_txt = "、".join(str(t) for t in list(targets)[:3])
-        lines.append(f"· 读库接收：正常（{tgt_txt}）" if tgt_txt else "· 读库接收：正常")
-    elif db_mode == "disabled":
-        lines.append("· 读库接收：已关闭，使用界面 OCR 监听")
-    elif db_mode == "unavailable":
-        lines.append(f"· 读库接收：不可用，使用界面 OCR 监听（{db_error or '模块加载失败'}）")
-    elif db_mode == "db":
-        lines.append("· 读库接收：连接不稳定，界面 OCR 兜底中（后台自动重试）")
-    else:
-        reason = db_error or "暂未连接成功"
-        lines.append(f"· 读库接收：降级为界面 OCR（{reason}，后台自动重试）")
-
+    if problems:
+        return "⚠️ 微信转发服务已启动，但暂不可发送：" + "、".join(problems)
     if not noway_started:
-        lines.append("· noway 后端：未启动")
-    elif noway_ok:
-        lines.append("· noway 后端：已连接")
-    else:
-        lines.append(f"· noway 后端：暂不可达（{noway_err or '连接失败'}，后台自动重试）")
-    return "\n".join(lines)
+        return "✅ 微信转发服务已启动（noway 未启动）"
+    return "✅ 微信转发服务已就绪，消息可以发送"
 
 
 def _startup_notify_target(cfg):

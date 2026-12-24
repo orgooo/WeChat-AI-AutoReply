@@ -1228,7 +1228,7 @@ def run_startup_notify_wechat_tests():
     probe_state["probe_ret"] = (True, "")
     assert probe_ns["_probe_noway_if_started"]() == (True, True, "")
 
-    # 13c: 通知文本：不展示白名单；noway 未启动直接写未启动，已启动才写已连接/暂不可达
+    # 13c: 通知文本：只报整体状态，不逐项展示必需组件，不展示白名单
     text_state = {
         "listener_ok": True, "listener_error": "", "wechat_found": True,
         "wechat_ver": "4", "wechat_iconic": False, "db_mode": "db",
@@ -1236,24 +1236,29 @@ def run_startup_notify_wechat_tests():
     }
     text_ns = extract_bot_symbols(
         {"_startup_notify_text"},
-        extra_ns={
-            "BOT_RUNTIME_STATE": text_state,
-            "NOWAY_REPLY_LISTEN": ("127.0.0.1", 18081),
-        },
+        extra_ns={"BOT_RUNTIME_STATE": text_state},
     )
+    # noway 未启动：非必须、不算异常，单行提示，不拆分列表
     t = text_ns["_startup_notify_text"](cfg, noway_ok=False, noway_err="ConnectTimeout: boom", noway_started=False)
-    assert t.startswith("⚠️ 微信转发服务已启动，但暂不可发送：noway 未启动"), t
-    assert "· noway 后端：未启动" in t, t
-    assert "暂不可达" not in t and "ConnectTimeout" not in t and "后台自动重试" not in t, t
-    assert "白名单" not in t, f"启动通知不应展示白名单: {t}"
-    assert "· 读库接收：正常（帅帅帅帅帅啊）" in t, t
+    assert t == "✅ 微信转发服务已启动（noway 未启动）", t
+    assert "\n" not in t and "白名单" not in t and "暂不可达" not in t, t
+    # noway 已启动且可达
     t = text_ns["_startup_notify_text"](cfg, noway_ok=True, noway_err="", noway_started=True)
-    assert t.startswith("✅ 微信转发服务已就绪，消息可以发送"), t
-    assert "· noway 后端：已连接" in t and "白名单" not in t, t
+    assert t == "✅ 微信转发服务已就绪，消息可以发送", t
+    # noway 已启动但不可达：作为异常原因写在同一行
     t = text_ns["_startup_notify_text"](cfg, noway_ok=False, noway_err="ConnectTimeout: boom", noway_started=True)
-    assert t.startswith("⚠️ 微信转发服务已启动，但暂不可发送：noway 暂不可达"), t
-    assert "· noway 后端：暂不可达（ConnectTimeout: boom，后台自动重试）" in t, t
-    assert "白名单" not in t, t
+    assert t == "⚠️ 微信转发服务已启动，但暂不可发送：noway 暂不可达", t
+    # 必需组件异常才出现在通知里，不罗列正常的回调监听/微信窗口/读库接收
+    t = text_ns["_startup_notify_text"](cfg, noway_ok=False, noway_started=False)
+    assert "\n" not in t and "回调监听" not in t and "微信窗口" not in t and "读库接收" not in t, t
+    text_state["wechat_iconic"] = True
+    t = text_ns["_startup_notify_text"](cfg, noway_ok=False, noway_started=False)
+    assert t == "⚠️ 微信转发服务已启动，但暂不可发送：微信窗口已最小化（转发暂停）", t
+    text_state["wechat_iconic"] = False
+    text_state["listener_ok"] = False
+    t = text_ns["_startup_notify_text"](cfg, noway_ok=True, noway_started=True)
+    assert t == "⚠️ 微信转发服务已启动，但暂不可发送：回调监听未启动", t
+    text_state["listener_ok"] = True
     t = text_ns["_startup_notify_text"](dict(cfg, whitelist_mode=False), noway_ok=True, noway_started=True)
     assert "白名单" not in t, t
 
@@ -1295,7 +1300,7 @@ def run_startup_notify_wechat_tests():
     assert any("发送微信消息失败（第 1 次）：微信窗口最小化，2s 后重试" in m for m in logs), logs
     assert any("已直接发送微信消息给【帅帅帅帅帅啊】（第 2 次尝试）" in m for m in logs), logs
 
-    print("[PASS] 13. 启动通知直发微信消息回归（非 noway internal-notify / 未启动不探测 / 不展示白名单 / 目标可配置 / 主扫描避让 / 失败退避重试）校验通过")
+    print("[PASS] 13. 启动通知直发微信消息回归（非 noway internal-notify / 未启动不探测 / 不展示白名单 / 单行整体状态 / 目标可配置 / 主扫描避让 / 失败退避重试）校验通过")
 
 
 if __name__ == "__main__":
