@@ -9,6 +9,8 @@ from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 
 from ui.theme import build_ui_font
 
+from ui.chat_review import ChatReviewPage
+
 from ui.widgets import (
     BodyLabel,
     CaptionLabel,

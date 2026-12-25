@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.pages import (
+    ChatReviewPage,
     HomePage,
     NowayPage,
     SandboxPage,
@@ -627,22 +628,8 @@ class WeChatBotGUI(FramelessMainWindow):
         self.sandboxPage = SandboxPage(self)
         # noway 后台管理网页（内嵌 rule_editor.html，走本地 noway 服务）
         self.nowayPage = NowayPage(NOWAY_DIR, NOWAY_PORT, NOWAY_ENV, self)
-        # 聊天审查页：内嵌 rule-canvas-ui 构建页，经 ?tab=chatreview 直达聊天审查页签
-        self.chatReviewPage = NowayPage(
-            NOWAY_DIR,
-            NOWAY_PORT,
-            NOWAY_ENV,
-            self,
-            page_path="/chat-review",
-            page_title="聊天审查",
-            page_description=(
-                "直接嵌入 noway 聊天记录审查页：左侧会话列表、右侧微信式聊天详情，"
-                "支持时间/账号/关键词筛选与消息右键处置（拉黑、黑名单、永久拒绝）。"
-            ),
-            default_tab="chatreview",
-            url_tokens=True,
-            show_url=False,
-        )
+        # 聊天审查页：原生 PySide6 实现，直接调用本地 noway HTTP API，不再内嵌网页
+        self.chatReviewPage = ChatReviewPage(NOWAY_PORT, NOWAY_ENV, self)
 
     def _register_page(self, route_key: str, widget: QWidget, icon_name: str, text: str):
         self._route_map[route_key] = widget
@@ -655,7 +642,7 @@ class WeChatBotGUI(FramelessMainWindow):
             # 进入聊天审查页时刷新一次：聊天记录持续更新，避免停留在旧列表
             if route_key == "chatreview":
                 try:
-                    page.reload_web()
+                    page.refresh()
                 except Exception:
                     pass
             self.pageStack.setCurrentWidget(page)
@@ -671,15 +658,6 @@ class WeChatBotGUI(FramelessMainWindow):
         self._register_page("chatreview", self.chatReviewPage, "chat", "聊天审查")
         self._register_page("noway", self.nowayPage, "server", "noway 后台")
         self.sidebar.routeSelected.connect(self.switch_to_route)
-
-        self._themeNavItem = self.sidebar.addNavItem(
-            route_key="toggleTheme",
-            icon_name="theme",
-            text="切换主题",
-            bottom=True,
-            selectable=False,
-            on_click=self.toggle_theme_mode,
-        )
         self.switch_to_route("home")
 
     def _connect_signals(self):
@@ -715,12 +693,6 @@ class WeChatBotGUI(FramelessMainWindow):
         self.sandboxPage.entSendMsg.returnPressed.connect(self.run_send_sim)
         self.sandboxPage.btnPickImage.clicked.connect(self.pick_send_image)
         self.sandboxPage.btnRunImage.clicked.connect(self.run_send_image_sim)
-
-    def toggle_theme_mode(self):
-        """Toggle between Light and Dark themes."""
-        is_dark = theme_manager.toggle()
-        mode_name = "深色模式" if is_dark else "浅色模式"
-        self._toast_info("主题已切换", f"当前已切换至{mode_name}")
 
     def _toast_success(self, title: str, content: str):
         ToastManager.show(
@@ -1928,12 +1900,15 @@ class WeChatBotGUI(FramelessMainWindow):
     def _on_noway_action_finished(self, level: str, title: str, content: str):
         self._noway_action_busy = False
         self._set_noway_buttons_enabled(True)
-        # 服务启停后后台页面可能连不上/已恢复：重载内嵌网页（含聊天审查页）
-        for _page in (self.nowayPage, self.chatReviewPage):
-            try:
-                _page.reload_web()
-            except Exception:
-                pass
+        # 服务启停后：noway 后台重载网页；原生聊天审查页刷新数据
+        try:
+            self.nowayPage.reload_web()
+        except Exception:
+            pass
+        try:
+            self.chatReviewPage.refresh()
+        except Exception:
+            pass
         if level == "success":
             self._toast_success(title, content)
         elif level == "info":
@@ -2790,7 +2765,8 @@ if __name__ == "__main__":
     # AA_ShareOpenGLContexts，否则加载网页时会直接 abort。
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app = QApplication(sys.argv)
-    theme_manager.init_auto_theme()
+    # 固定使用浅色样式，不再提供/跟随系统主题切换
+    theme_manager.set_dark(False)
     if not _acquire_gui_single_instance():
         dlg = ConfirmDialog(
             "控制中心已在运行",
