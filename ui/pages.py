@@ -461,6 +461,7 @@ class NowayPage(QWidget):
         else:
             # 聊天审查页不展示带令牌的完整地址栏，仅保留刷新 / 浏览器打开
             self.entUrl.setParent(None)
+            self.btnOpen.hide()
             tb.addStretch(1)
         tb.addWidget(self.btnReload)
         tb.addWidget(self.btnOpenBrowser)
