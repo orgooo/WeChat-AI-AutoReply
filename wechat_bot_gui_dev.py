@@ -27,9 +27,11 @@ from PySide6.QtWidgets import (
 )
 
 from ui.pages import (
+    AccountManagePage,
+    BlockWordPage,
     ChatReviewPage,
     HomePage,
-    NowayPage,
+    MessageContentPage,
     SandboxPage,
     WhitelistPage,
 )
@@ -626,10 +628,11 @@ class WeChatBotGUI(FramelessMainWindow):
         )
         self.whitelistPage = WhitelistPage(self)
         self.sandboxPage = SandboxPage(self)
-        # noway 后台管理网页（内嵌 rule_editor.html，走本地 noway 服务）
-        self.nowayPage = NowayPage(NOWAY_DIR, NOWAY_PORT, NOWAY_ENV, self)
-        # 聊天审查页：原生 PySide6 实现，直接调用本地 noway HTTP API，不再内嵌网页
+        # 消息内容 / 屏蔽词转换 / 聊天审查：原生 PySide6 实现，直接调用本地 noway HTTP API，不再内嵌网页
+        self.messageContentPage = MessageContentPage(NOWAY_PORT, NOWAY_ENV, self)
+        self.blockWordPage = BlockWordPage(NOWAY_PORT, NOWAY_ENV, self)
         self.chatReviewPage = ChatReviewPage(NOWAY_PORT, NOWAY_ENV, self)
+        self.accountManagePage = AccountManagePage(NOWAY_PORT, NOWAY_ENV, NOWAY_DIR, self)
 
     def _register_page(self, route_key: str, widget: QWidget, icon_name: str, text: str):
         self._route_map[route_key] = widget
@@ -639,8 +642,11 @@ class WeChatBotGUI(FramelessMainWindow):
     def switch_to_route(self, route_key: str):
         page = self._route_map.get(route_key)
         if page is not None:
-            # 进入聊天审查页时刷新一次：聊天记录持续更新，避免停留在旧列表
-            if route_key == "chatreview":
+            # 进入页面时刷新一次；屏蔽词页有未保存编辑时不自动覆盖
+            should_refresh = route_key in ("chatreview", "messagecontent", "accounts")
+            if route_key == "blockwords" and not page.is_dirty():
+                should_refresh = True
+            if should_refresh:
                 try:
                     page.refresh()
                 except Exception:
@@ -656,7 +662,9 @@ class WeChatBotGUI(FramelessMainWindow):
         self._register_page("whitelist", self.whitelistPage, "people", "白名单")
         self._register_page("sandbox", self.sandboxPage, "bot", "测试沙盒")
         self._register_page("chatreview", self.chatReviewPage, "chat", "聊天审查")
-        self._register_page("noway", self.nowayPage, "server", "noway 后台")
+        self._register_page("messagecontent", self.messageContentPage, "book", "消息内容")
+        self._register_page("blockwords", self.blockWordPage, "settings", "屏蔽词转换")
+        self._register_page("accounts", self.accountManagePage, "people", "账号管理")
         self.sidebar.routeSelected.connect(self.switch_to_route)
         self.switch_to_route("home")
 
@@ -1900,15 +1908,12 @@ class WeChatBotGUI(FramelessMainWindow):
     def _on_noway_action_finished(self, level: str, title: str, content: str):
         self._noway_action_busy = False
         self._set_noway_buttons_enabled(True)
-        # 服务启停后：noway 后台重载网页；原生聊天审查页刷新数据
-        try:
-            self.nowayPage.reload_web()
-        except Exception:
-            pass
-        try:
-            self.chatReviewPage.refresh()
-        except Exception:
-            pass
+        # 服务启停后：刷新各原生页面的数据
+        for _page in (self.messageContentPage, self.blockWordPage, self.chatReviewPage, self.accountManagePage):
+            try:
+                _page.refresh()
+            except Exception:
+                pass
         if level == "success":
             self._toast_success(title, content)
         elif level == "info":
@@ -2761,9 +2766,6 @@ if __name__ == "__main__":
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
-    # QtWebEngine（noway 后台内嵌页）要求：必须在创建 QApplication 之前设置
-    # AA_ShareOpenGLContexts，否则加载网页时会直接 abort。
-    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app = QApplication(sys.argv)
     # 固定使用浅色样式，不再提供/跟随系统主题切换
     theme_manager.set_dark(False)
