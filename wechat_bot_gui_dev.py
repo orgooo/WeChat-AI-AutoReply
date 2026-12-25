@@ -627,6 +627,22 @@ class WeChatBotGUI(FramelessMainWindow):
         self.sandboxPage = SandboxPage(self)
         # noway 后台管理网页（内嵌 rule_editor.html，走本地 noway 服务）
         self.nowayPage = NowayPage(NOWAY_DIR, NOWAY_PORT, NOWAY_ENV, self)
+        # 聊天审查页：内嵌 rule-canvas-ui 构建页，经 ?tab=chatreview 直达聊天审查页签
+        self.chatReviewPage = NowayPage(
+            NOWAY_DIR,
+            NOWAY_PORT,
+            NOWAY_ENV,
+            self,
+            page_path="/chat-review",
+            page_title="聊天审查",
+            page_description=(
+                "直接嵌入 noway 聊天记录审查页：左侧会话列表、右侧微信式聊天详情，"
+                "支持时间/账号/关键词筛选与消息右键处置（拉黑、黑名单、永久拒绝）。"
+                f"数据走本地 noway 服务 http://127.0.0.1:{NOWAY_PORT}/api/rule-editor。"
+            ),
+            default_tab="chatreview",
+            url_tokens=True,
+        )
 
     def _register_page(self, route_key: str, widget: QWidget, icon_name: str, text: str):
         self._route_map[route_key] = widget
@@ -636,6 +652,12 @@ class WeChatBotGUI(FramelessMainWindow):
     def switch_to_route(self, route_key: str):
         page = self._route_map.get(route_key)
         if page is not None:
+            # 进入聊天审查页时刷新一次：聊天记录持续更新，避免停留在旧列表
+            if route_key == "chatreview":
+                try:
+                    page.reload_web()
+                except Exception:
+                    pass
             self.pageStack.setCurrentWidget(page)
             self.sidebar.setCurrentRoute(route_key)
 
@@ -646,6 +668,7 @@ class WeChatBotGUI(FramelessMainWindow):
         self._register_page("home", self.homePage, "home", "控制台")
         self._register_page("whitelist", self.whitelistPage, "people", "白名单")
         self._register_page("sandbox", self.sandboxPage, "bot", "测试沙盒")
+        self._register_page("chatreview", self.chatReviewPage, "chat", "聊天审查")
         self._register_page("noway", self.nowayPage, "server", "noway 后台")
         self.sidebar.routeSelected.connect(self.switch_to_route)
 
@@ -1905,11 +1928,12 @@ class WeChatBotGUI(FramelessMainWindow):
     def _on_noway_action_finished(self, level: str, title: str, content: str):
         self._noway_action_busy = False
         self._set_noway_buttons_enabled(True)
-        # 服务启停后后台页面可能连不上/已恢复：重载一次内嵌网页
-        try:
-            self.nowayPage.reload_web()
-        except Exception:
-            pass
+        # 服务启停后后台页面可能连不上/已恢复：重载内嵌网页（含聊天审查页）
+        for _page in (self.nowayPage, self.chatReviewPage):
+            try:
+                _page.reload_web()
+            except Exception:
+                pass
         if level == "success":
             self._toast_success(title, content)
         elif level == "info":

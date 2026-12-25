@@ -384,15 +384,19 @@ class SandboxPage(ScrollArea):
         root.addWidget(send_card, 1)
 
 class NowayPage(QWidget):
-    """noway 后台管理网页（规则中心 / 聊天审查 / 画布）的嵌入式视图。
+    """noway 网页的嵌入式视图（QtWebEngine）。
 
-    用 QtWebEngine 加载 noway 仓库根目录的 rule_editor.html，并通过 `?api=` 把
-    API 根指向本地 noway 服务（默认 http://127.0.0.1:6656/api/rule-editor）。
+    默认加载 noway 的规则中心页面 `rule_editor.html`（GET /rule-editor）；
+    也用于「聊天审查」页：加载 rule-canvas-ui 构建的单文件页面（GET /chat-review），
+    通过 `?tab=chatreview` 直达聊天审查页签。两种页面都通过 `?api=` 把 API 根指向
+    本地 noway 服务（默认 http://127.0.0.1:6656/api/rule-editor）。
 
-    页面里的 AUTH_TOKEN / CHAT_TOKEN 是前端硬编码的，本地启动环境
+    旧页面里的 AUTH_TOKEN / CHAT_TOKEN 是前端硬编码的，本地启动环境
     （start_all.ps1 / 控制中心的 NOWAY_ENV）用的是 test-* 令牌，两者不同；
     这里在文档创建时注入一段脚本，把 Authorization 改写成当前环境的值
     （rule-editor 接口用 AUTH_TOKEN，/api/enc-key 注册用 CHAT_TOKEN）。
+    新版 rule-canvas-ui 还会把令牌放进信封内层，故额外用 `?token=&chat_token=`
+    URL 覆盖（api.ts 原生支持）；url_tokens=True 时自动拼上。
     """
 
     def __init__(
@@ -401,12 +405,22 @@ class NowayPage(QWidget):
         noway_port: int,
         tokens: dict | None = None,
         parent: QWidget | None = None,
+        *,
+        page_path: str = "/rule-editor",
+        page_title: str = "noway 后台管理",
+        page_description: str | None = None,
+        default_tab: str = "",
+        url_tokens: bool = False,
     ):
         super().__init__(parent)
-        self.setObjectName("nowayPage")
         self._noway_dir = noway_dir
         self._noway_port = int(noway_port)
         self._tokens = dict(tokens or {})
+        self._page_path = page_path or "/rule-editor"
+        self._page_title = page_title
+        self._default_tab = default_tab
+        self._url_tokens = bool(url_tokens)
+        self.setObjectName("chatReviewPage" if default_tab == "chatreview" else "nowayPage")
         self.web = None
 
         root = QVBoxLayout(self)
@@ -415,12 +429,14 @@ class NowayPage(QWidget):
 
         header = QVBoxLayout()
         header.setSpacing(3)
-        header.addWidget(SubtitleLabel("noway 后台管理", self))
-        cap = CaptionLabel(
-            "直接嵌入规则中心页面（rule_editor.html）：规则链、消息池、聊天审查、服务配置都在这里；"
-            f"数据走本地 noway 服务 http://127.0.0.1:{self._noway_port}/api/rule-editor。",
-            self,
-        )
+        header.addWidget(SubtitleLabel(self._page_title, self))
+        if page_description is None:
+            page_description = (
+                "直接嵌入 noway 规则中心页面（rule_editor.html）：规则链、消息池、服务配置；"
+                "聊天审查请用左侧「聊天审查」页。"
+                f"数据走本地 noway 服务 http://127.0.0.1:{self._noway_port}/api/rule-editor。"
+            )
+        cap = CaptionLabel(page_description, self)
         cap.setWordWrap(True)
         header.addWidget(cap)
         root.addLayout(header)
@@ -475,11 +491,20 @@ class NowayPage(QWidget):
     def _page_url(self):
         from PySide6.QtCore import QUrl, QUrlQuery
 
-        # 页面由 noway 服务自身提供（GET /rule-editor），与 API 同源：
+        # 页面由 noway 服务自身提供（GET /rule-editor 或 /chat-review），与 API 同源：
         # 没有 CORS 问题，localStorage 也稳定。?api= 指向本地 API 根。
-        u = QUrl(f"http://127.0.0.1:{self._noway_port}/rule-editor")
+        u = QUrl(f"http://127.0.0.1:{self._noway_port}{self._page_path}")
         q = QUrlQuery()
         q.addQueryItem("api", f"http://127.0.0.1:{self._noway_port}/api/rule-editor")
+        if self._default_tab:
+            q.addQueryItem("tab", self._default_tab)
+        if self._url_tokens:
+            auth = str(self._tokens.get("AUTH_TOKEN", "")).strip()
+            chat = str(self._tokens.get("CHAT_TOKEN", "")).strip()
+            if auth:
+                q.addQueryItem("token", auth)
+            if chat:
+                q.addQueryItem("chat_token", chat)
         u.setQuery(q)
         return u
 
