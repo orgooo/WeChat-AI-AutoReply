@@ -638,10 +638,10 @@ class WeChatBotGUI(FramelessMainWindow):
             page_description=(
                 "直接嵌入 noway 聊天记录审查页：左侧会话列表、右侧微信式聊天详情，"
                 "支持时间/账号/关键词筛选与消息右键处置（拉黑、黑名单、永久拒绝）。"
-                f"数据走本地 noway 服务 http://127.0.0.1:{NOWAY_PORT}/api/rule-editor。"
             ),
             default_tab="chatreview",
             url_tokens=True,
+            show_url=False,
         )
 
     def _register_page(self, route_key: str, widget: QWidget, icon_name: str, text: str):

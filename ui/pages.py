@@ -411,6 +411,7 @@ class NowayPage(QWidget):
         page_description: str | None = None,
         default_tab: str = "",
         url_tokens: bool = False,
+        show_url: bool = True,
     ):
         super().__init__(parent)
         self._noway_dir = noway_dir
@@ -420,6 +421,7 @@ class NowayPage(QWidget):
         self._page_title = page_title
         self._default_tab = default_tab
         self._url_tokens = bool(url_tokens)
+        self._show_url = bool(show_url)
         self.setObjectName("chatReviewPage" if default_tab == "chatreview" else "nowayPage")
         self.web = None
 
@@ -453,8 +455,13 @@ class NowayPage(QWidget):
         self.btnOpen = PushButton("play", "打开", toolbar)
         self.btnReload = PushButton("sync", "刷新", toolbar)
         self.btnOpenBrowser = PushButton("document", "在浏览器打开", toolbar)
-        tb.addWidget(self.entUrl, 1)
-        tb.addWidget(self.btnOpen)
+        if self._show_url:
+            tb.addWidget(self.entUrl, 1)
+            tb.addWidget(self.btnOpen)
+        else:
+            # 聊天审查页不展示带令牌的完整地址栏，仅保留刷新 / 浏览器打开
+            self.entUrl.setParent(None)
+            tb.addStretch(1)
         tb.addWidget(self.btnReload)
         tb.addWidget(self.btnOpenBrowser)
         root.addWidget(toolbar)
