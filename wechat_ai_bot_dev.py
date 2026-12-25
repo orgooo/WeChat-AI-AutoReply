@@ -311,6 +311,7 @@ class _PaddleOCRVLEngineProxy:
         self._result_cache = OrderedDict()
         self._result_cache_max = 48
         self._result_cache_lock = threading.Lock()
+        self._last_vl_empty_fb_log = 0.0
 
     @staticmethod
     def _clone_items(items):
@@ -325,6 +326,9 @@ class _PaddleOCRVLEngineProxy:
             return hit
 
     def _cache_put(self, key, items):
+        # 绝不缓存空结果：VL 偶发漏字/瞬态失败写空进缓存后，ROI 像素不变就会永远命中空列表
+        if not items:
+            return
         snap = self._clone_items(items)
         with self._result_cache_lock:
             self._result_cache[key] = snap
@@ -392,8 +396,19 @@ class _PaddleOCRVLEngineProxy:
                     pyw = cand
         return pyw, script
 
+    def _worker_port_open(self):
+        try:
+            with socket.create_connection(("127.0.0.1", int(self.port)), timeout=0.4):
+                return True
+        except Exception:
+            return False
+
     def _ensure_worker(self):
         if not self.auto_spawn:
+            return
+        # 端口已有 worker 监听（即使模型还在加载、/health 尚未 ready）时绝不重复拉起，
+        # 避免启动瞬间主循环/预热/发送重试并发拉起多个 worker 争抢 18099 端口和 llama-server。
+        if self._worker_port_open():
             return
         now = time.monotonic()
         if now - self._last_spawn < 25.0:
@@ -491,15 +506,37 @@ class _PaddleOCRVLEngineProxy:
             )
             if r.status_code == 200:
                 j = r.json()
-                if j.get("ok"):
+                if j.get("ok") and not j.get("busy"):
                     out = []
                     for item in j.get("items") or []:
                         if isinstance(item, (list, tuple)) and len(item) >= 3:
                             out.append((item[0], str(item[1]), float(item[2])))
+                    if out:
+                        self._fail_streak = 0
+                        self._cache_put(cache_key, out)
+                        el = j.get("elapsed")
+                        return self._clone_items(out), (float(el) if isinstance(el, (int, float)) else 0.0)
+                    # VL 返回空但 ROI 明显有墨迹/对比度（非纯空白底）时，用本地 RapidOCR 快速补一次，
+                    # 避免 VLM 偶发漏字直接演变成「顶栏未识别到标题 / 列表找不到目标」误判熔断。
                     self._fail_streak = 0
-                    self._cache_put(cache_key, out)
-                    el = j.get("elapsed")
-                    return self._clone_items(out), (float(el) if isinstance(el, (int, float)) else 0.0)
+                    try:
+                        gray_std = float(np.asarray(im.convert("L")).std())
+                    except Exception:
+                        gray_std = 99.0
+                    if gray_std >= 6.0:
+                        fb_res, fb_el = self._fallback_run(im, use_cls)
+                        if fb_res:
+                            now_m = time.monotonic()
+                            if now_m - self._last_vl_empty_fb_log >= 30.0:
+                                self._last_vl_empty_fb_log = now_m
+                                try:
+                                    log(f"🔄 [OCR补充识别] PaddleOCR-VL 本次返回空但画面有内容，RapidOCR 补充识别到 {len(fb_res)} 行文本")
+                                except Exception:
+                                    pass
+                            self._cache_put(cache_key, fb_res)
+                            return fb_res, fb_el
+                    return ([], 0.0)
+            # 503（模型加载中 / predict busy）或异常 JSON：走下面兜底分支，不写缓存
             self._fail_streak += 1
             if r.status_code == 503:
                 # 模型仍在加载中，尝试拉起后走兜底，不触发熔断
@@ -2228,11 +2265,28 @@ def extract_active_chat_title(res, layout):
         if chat_start_x <= cx <= (chat_start_x + int(0.78 * (total_w - chat_start_x))) and cy <= header_h:
             if t_clean in ["最小化", "最大化", "关闭", "设置", "聊天信息", "搜索", "表情", "发送", "文件", "截图", "语音聊天", "视频聊天", "…", "...", "口", "-", "x", "X"]:
                 continue
+            # 会话列表时间戳偶发落入顶栏 ROI（实测曾把标题拼成「5:09 帅帅帅帅帅啊」导致误判偏离）：
+            # 纯时间/日期串一律不作标题
+            time_re = globals().get("_SYSTEM_TIME_RE")
+            if time_re is not None and time_re.match(t_clean):
+                continue
+            if re.match(r'^(?:昨天|前天|今天)\s+\d{1,2}:\d{2}', t_clean):
+                continue
             title_candidates.append((cx, t_clean))
-            
+
     # 按水平从左到右严格排序，确保分段识别的标题词序绝对正确
     title_candidates.sort(key=lambda x: x[0])
-    return " ".join(t for _, t in title_candidates)
+    if not title_candidates:
+        return ""
+    # 只取左起连续昵称簇：右侧相隔很远的杂字/图标误识不拼进好友名
+    clustered = [title_candidates[0]]
+    prev_cx = title_candidates[0][0]
+    for cx, t in title_candidates[1:]:
+        if cx - prev_cx > 110.0:
+            break
+        clustered.append((cx, t))
+        prev_cx = cx
+    return " ".join(t for _, t in clustered)
 
 # =============================================================================
 # 5. CHROMATIC BUBBLE PARSER & MULTI-LINE AGGREGATION
@@ -2805,6 +2859,11 @@ SCAN_SKIP_OCR_UNTIL = 0.0
 _HEADER_OCR_CACHE = None
 
 
+def _invalidate_header_ocr_cache():
+    global _HEADER_OCR_CACHE
+    _HEADER_OCR_CACHE = None
+
+
 def get_header_ocr_cached(img, layout):
     global _HEADER_OCR_CACHE
     try:
@@ -2820,12 +2879,17 @@ def get_header_ocr_cached(img, layout):
         )
         c = _HEADER_OCR_CACHE
         if c is not None and c[0] == sig and c[1] == h:
-            return c[2]
+            # 非空结果长期缓存；空结果只做 1.2s 极短负缓存，防止 VLM 每次 1.7s 的调用以 0.5s 间隔
+            # 无休止打满单个推理槽位，饿死侧栏/发送核验等其他 OCR 请求（负缓存不会长期固化空结果）
+            if c[2] or (len(c) >= 4 and (time.time() - c[3]) < 1.2):
+                return c[2]
         res = ocr_header(img, layout)
-        # 只缓存非空结果：偶发 OCR 返回空（引擎瞬态/画面半渲染）若缓存下来，
+        # 只长期缓存非空结果：偶发 OCR 返回空（引擎瞬态/画面半渲染）若长期缓存下来，
         # 在顶栏像素不变期间会一直复用空结果 → 误报「顶栏未识别到标题」并触发整轮纠偏。
         if res:
-            _HEADER_OCR_CACHE = (sig, h, res)
+            _HEADER_OCR_CACHE = (sig, h, res, time.time())
+        else:
+            _HEADER_OCR_CACHE = (sig, h, [], time.time())
         return res
     except Exception:
         try:
@@ -4788,6 +4852,25 @@ def _send_reply_instant_impl(hwnd, rect, layout, target, final_reply, image_path
             if not user32.IsIconic(hwnd):
                 break
         time.sleep(0.25)
+    # 窗口若仍大部处于屏幕外（如绕过外层包装直接调用），PrintWindow 会抓旧帧 → 先强制召回屏幕内并重绘
+    try:
+        r_chk = wintypes.RECT()
+        if user32.GetWindowRect(hwnd, ctypes.byref(r_chk)):
+            w_c, h_c = max(1, r_chk.right - r_chk.left), max(1, r_chk.bottom - r_chk.top)
+            vx_c, vy_c = int(user32.GetSystemMetrics(76)), int(user32.GetSystemMetrics(77))
+            vw_c = int(user32.GetSystemMetrics(78)) or int(user32.GetSystemMetrics(0))
+            vh_c = int(user32.GetSystemMetrics(79)) or int(user32.GetSystemMetrics(1))
+            vis_c = max(0, min(r_chk.right, vx_c + vw_c) - max(r_chk.left, vx_c)) * max(0, min(r_chk.bottom, vy_c + vh_c) - max(r_chk.top, vy_c))
+            if vis_c < int(0.35 * w_c * h_c):
+                nx_c = max(vx_c, min(int(r_chk.left), vx_c + vw_c - w_c))
+                ny_c = max(vy_c, min(int(r_chk.top), vy_c + vh_c - h_c))
+                user32.SetWindowPos(hwnd, 0, nx_c, ny_c, 0, 0, 0x0001 | 0x0004 | 0x0010)
+                user32.InvalidateRect(hwnd, None, True)
+                user32.UpdateWindow(hwnd)
+                time.sleep(0.45)
+    except Exception:
+        pass
+
     img_now, cur_rect, cur_scale = grab_wechat_window(hwnd)
     if not img_now or img_now.size[0] < 300 or img_now.size[1] < 200:
         log(f"⚠️ [发送前核验失败] 无法获取完整微信画面（窗口可能仍处于最小化状态），终止发送防误触。")
@@ -4800,46 +4883,86 @@ def _send_reply_instant_impl(hwnd, rect, layout, target, final_reply, image_path
     # 首轮尝试直接复用发送前核验刚抓的画面作为基线，省掉一次整窗抓图（约 50~100ms）
     preflight_img = img_now
 
-    # 阶段 1（95%+ 极速路径）：仅裁切顶栏标题区 100% 原始分辨率 OCR（免整窗扫描，兼容 200% DPI）
-    # 顶栏像素与上次已核验的完全一致时直接走缓存（省 ~180~320ms）
-    res_hdr_now = get_header_ocr_cached(img_now, cur_layout)
-    cur_title = extract_active_chat_title(res_hdr_now, cur_layout)
-    if not cur_title:
-        # 顶栏 OCR 偶发空（瞬态）先重试一次再走 2 秒级的侧栏纠偏，避免把已对准的窗口误判为偏离
-        res_hdr_now = ocr_header(img_now, cur_layout)
+    # 阶段 1（95%+ 极速路径）：顶栏标题核验。空结果绝不当作「不在目标会话」立即走侧栏重定向——
+    # 离屏移回/重绘慢/VLM 瞬态漏字都会给假空；最多重抓重试 3 次（绕开任何缓存）确认后再判偏离。
+    cur_title = ""
+    for hdr_try in range(3):
+        if hdr_try == 0:
+            res_hdr_now = get_header_ocr_cached(img_now, cur_layout)
+        else:
+            time.sleep(0.45)
+            fresh_img, _, _ = grab_wechat_window(hwnd)
+            if fresh_img and fresh_img.size[0] >= 300 and fresh_img.size[1] >= 200:
+                img_now = fresh_img
+                cur_W, cur_H = img_now.size
+                cur_layout = compute_wechat_layout(cur_W, cur_H, img_now)
+                preflight_img = img_now
+            res_hdr_now = ocr_header(img_now, cur_layout)
         cur_title = extract_active_chat_title(res_hdr_now, cur_layout)
+        if cur_title:
+            break
     is_right_target = _header_title_matches(cur_title, [target])[0] if cur_title else False
 
     # 阶段 2（仅当顶栏不是目标好友时，按需补跑左侧会话列表 ROI 重定向纠偏）
     if not is_right_target:
         log(f"⚠️ [发送前纠偏] 检测到窗口偏离（当前为【{cur_title or '顶栏未识别到标题'}】），正在重定向锁定【{target}】...")
-        res_sb_now = ocr_sidebar(img_now, cur_layout)
-        found_cand_y = None
+
+        def _locate_target_y(img_use, layout_use):
+            res_sb = ocr_sidebar(img_use, layout_use)
+            sw_u = layout_use["sidebar_w"]
+            csx_u = layout_use["chat_start_x"]
+            for b, txt, sc in res_sb:
+                cx = (b[0][0] + b[1][0]) / 2.0
+                cy = (b[0][1] + b[2][1]) / 2.0
+                if sw_u <= cx <= csx_u and (layout_use["header_h"] + 5) <= cy <= (img_use.size[1] - 20):
+                    if is_name_matched_strict(txt.strip(), [target])[0]:
+                        return cy, len(res_sb or [])
+            return None, len(res_sb or [])
+
         sidebar_w = cur_layout["sidebar_w"]
         chat_start_x = cur_layout["chat_start_x"]
-        for b, txt, sc in res_sb_now:
-            cx = (b[0][0] + b[1][0]) / 2.0
-            cy = (b[0][1] + b[2][1]) / 2.0
-            if sidebar_w <= cx <= chat_start_x and (cur_layout["header_h"] + 5) <= cy <= (cur_H - 20):
-                if is_name_matched_strict(txt.strip(), [target])[0]:
-                    found_cand_y = cy
-                    break
+        found_cand_y, sb_count = _locate_target_y(img_now, cur_layout)
+        if found_cand_y is None and sb_count == 0:
+            # 侧栏 OCR 整趟空结果时重抓再试一次，排除半渲染帧直接判「未定位到目标」
+            time.sleep(0.4)
+            fresh_sb, _, _ = grab_wechat_window(hwnd)
+            if fresh_sb and fresh_sb.size[0] >= 300:
+                img_now = fresh_sb
+                cur_W, cur_H = img_now.size
+                cur_layout = compute_wechat_layout(cur_W, cur_H, img_now)
+                preflight_img = img_now
+                sidebar_w = cur_layout["sidebar_w"]
+                chat_start_x = cur_layout["chat_start_x"]
+                found_cand_y, _ = _locate_target_y(img_now, cur_layout)
 
         if found_cand_y is not None:
             click_x = int(sidebar_w + 0.45 * (chat_start_x - sidebar_w))
             post_click_client_point(hwnd, click_x, int(found_cand_y))
-            time.sleep(0.30)  # 等待 Qt5 完成右侧视窗切换渲染
-            # 🔥 纠偏后二次核验：重新抓图仅裁切顶栏 ROI 复核，绝不盲信点击一定生效（防串发红线）
-            img_chk, _, _ = grab_wechat_window(hwnd)
+            _invalidate_header_ocr_cache()  # 切会话后旧顶栏像素缓存作废
+            time.sleep(0.45)  # 等待 Qt 完成右侧视窗切换渲染
+            # 🔥 纠偏后二次核验：重新抓图仅裁切顶栏 ROI 复核，绝不盲信点击一定生效（防串发红线）；
+            # 偶发首帧未刷新或 OCR 空结果再重抓复核 2 次，避免好端端的纠偏被瞬态误判打断。
+            chk_title = ""
+            img_chk = None
+            chk_W, chk_H, chk_layout = cur_W, cur_H, cur_layout
+            for chk_try in range(3):
+                if chk_try > 0:
+                    time.sleep(0.5)
+                fresh_c, _, _ = grab_wechat_window(hwnd)
+                if fresh_c:
+                    img_chk = fresh_c
+                if not img_chk:
+                    break
+                chk_W, chk_H = img_chk.size
+                chk_layout = compute_wechat_layout(chk_W, chk_H, img_chk)
+                res_hdr = get_header_ocr_cached(img_chk, chk_layout) if chk_try == 0 else ocr_header(img_chk, chk_layout)
+                chk_title = extract_active_chat_title(res_hdr, chk_layout)
+                if chk_title and _header_title_matches(chk_title, [target])[0]:
+                    break
             if not img_chk:
                 log(f"🚫 [安全熔断] 纠偏后无法抓图复核顶栏，放弃本次发送防串发！")
                 restore_user_foreground(user_orig_hwnd, hwnd)
                 return False
-            chk_W, chk_H = img_chk.size
-            chk_layout = compute_wechat_layout(chk_W, chk_H, img_chk)
-            chk_rois = get_wechat_roi_boxes(chk_layout)
-            res_hdr = get_header_ocr_cached(img_chk, chk_layout)
-            chk_title = extract_active_chat_title(res_hdr, chk_layout)
             if not (chk_title and _header_title_matches(chk_title, [target])[0]):
                 log(f"🚫 [安全熔断] 纠偏后顶栏仍为【{chk_title or '非目标'}】，点击未生效，放弃本次发送防串发！")
                 restore_user_foreground(user_orig_hwnd, hwnd)
@@ -5432,7 +5555,13 @@ def send_reply_instant(hwnd, rect, layout, target, final_reply, image_path=None,
                     if user32.SetWindowPos(hwnd, 0, new_x, new_y, 0, 0, 0x0001 | 0x0004 | 0x0010):
                         moved = True
                         log(f"🪟 [离屏临时移回] 微信窗口可见面积不足 35%（当前 x={orig_l}, y={orig_t}），临时移回屏幕 ({new_x}, {new_y}) 发送，完成后恢复原位置")
-                        time.sleep(0.20)  # 等 Qt 完成一次真实重绘，恢复 PrintWindow 新鲜帧
+                        # 强制触发 Qt 重绘并给足首帧渲染时间（原 0.20s 实测经常还没重绘完就抓了旧帧去核验顶栏）
+                        try:
+                            user32.InvalidateRect(hwnd, None, True)
+                            user32.UpdateWindow(hwnd)
+                        except Exception:
+                            pass
+                        time.sleep(0.45)
     except Exception:
         moved = False
     result = False

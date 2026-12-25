@@ -237,11 +237,16 @@ def run_ocr(png_bytes, mode="spotting"):
         }],
         "max_tokens": _MAX_NEW_TOKENS if mode == "spotting" else min(_MAX_NEW_TOKENS, 1024),
         "temperature": 0.0,
+        # 关闭 llama-server 槽位 KV 前缀缓存：OCR 每次 prompt 文本都是同一个「Spotting:」，
+        # 开启缓存时 LCP 命中会复用上一张图的部分 KV（日志可见 n_past 截断告警 + 偶发只输出 1 个 EOS
+        # 返回空 content），导致明明有字却返回空结果。关掉后每张图独立完整编码，稳定优先。
+        "cache_prompt": False,
     }
 
     t0 = time.monotonic()
-    if not _PREDICT_LOCK.acquire(timeout=20.0):
-        return {"items": [], "elapsed": 0.0, "busy": True, "engine": "PaddleOCR-VL-1.8-" + mode, "count": 0}
+    if not _PREDICT_LOCK.acquire(timeout=15.0):
+        # busy 由 Handler 映射为 HTTP 503（ok=False），绝不能让客户端当成 200 正常空结果缓存起来
+        return {"items": [], "elapsed": round(time.monotonic() - t_start, 4), "busy": True, "error": "predict lock busy", "engine": "PaddleOCR-VL-1.8-" + mode, "count": 0}
     try:
         r = _LOCAL_HTTP.post(f"http://127.0.0.1:{_LLAMA_PORT}/v1/chat/completions", json=payload, timeout=30.0)
         r.raise_for_status()
@@ -264,13 +269,23 @@ def run_ocr(png_bytes, mode="spotting"):
         "count": len(items),
         "gen_tps": round(float((j.get("timings") or {}).get("predicted_per_second") or 0.0), 1),
     }
-    _cache_put(cache_key, dict(result, items=list(items)))
+    # 只缓存非空结果：模型偶发漏字/返回空串时绝不能写进缓存，否则同一 ROI 像素不变会永久复用空结果
+    if items:
+        _cache_put(cache_key, dict(result, items=list(items)))
     return result
 
 
 class _Server(ThreadingHTTPServer):
     allow_reuse_address = False
     daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        # 客户端超时先断开（走 RapidOCR 兜底）时服务端回写会触发 10053/10054，属正常竞态，不刷 Traceback
+        import sys
+        et = sys.exc_info()[0]
+        if et in (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError):
+            return
+        super().handle_error(request, client_address)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -308,6 +323,10 @@ class Handler(BaseHTTPRequestHandler):
             png_bytes = self.rfile.read(length)
             mode = "ocr" if "mode=ocr" in self.path else "spotting"
             result = run_ocr(png_bytes, mode=mode)
+            if result.get("busy"):
+                result["ok"] = False
+                self._send_json(503, result)
+                return
             result["ok"] = True
             self._send_json(200, result)
         except Exception as e:
